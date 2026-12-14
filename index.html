@@ -1,23 +1,33 @@
 <!doctype html>
 <html lang="en">
+
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Family gallery</title>
   <link rel="stylesheet" href="style.css">
 </head>
+
 <body>
   <header>
     <h1>Family gallery</h1>
-    <button id="logout" class="plain" hidden>Log out</button>
+    <button id="logout" type="button" class="plain" hidden>Log out</button>
   </header>
   <p id="msg" role="status"></p>
 
   <form id="auth" class="card" hidden>
-    <input id="email" type="email" placeholder="Email" required>
-    <input id="password" type="password" placeholder="Password (8+ characters)" minlength="8" required>
+    <input id="email" type="email" placeholder="Email" autocomplete="email" required>
+    <input id="password" type="password" placeholder="Password (8+ characters)" minlength="8"
+      autocomplete="current-password" required>
     <button value="login">Log in</button>
     <button value="signup" class="plain">Create account</button>
+    <button id="resend" type="button" class="plain" hidden>Resend confirmation email</button>
+  </form>
+
+  <form id="profile" class="card" hidden>
+    <h2>Choose your display name</h2>
+    <input id="displayName" placeholder="Your name (as family will see it)" maxlength="80" required>
+    <button>Continue</button>
   </form>
 
   <section id="setup" hidden>
@@ -44,15 +54,18 @@
           <option value="selected">Selected people</option>
         </select>
       </label>
-      <fieldset id="people" hidden><legend>Send to</legend></fieldset>
+      <fieldset id="people" hidden>
+        <legend>Send to</legend>
+      </fieldset>
       <button>Upload</button>
     </form>
     <div id="gallery"></div>
-    <button id="more" class="plain" hidden>Load more</button>
+    <button id="more" type="button" class="plain" hidden>Load more</button>
   </main>
 
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="config.js"></script>
   <script src="app.js"></script>
 </body>
+
 </html>

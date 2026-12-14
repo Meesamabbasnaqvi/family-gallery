@@ -7,10 +7,15 @@ h1 { font-size: 1.4rem; } h2 { font-size: 1.1rem; margin: 0; }
 input, select, button { font: inherit; padding: 10px; border-radius: 6px; border: 1px solid #bbb; max-width: 100%; }
 button { background: #1f5c4a; color: #fff; border-color: #1f5c4a; cursor: pointer; }
 button.plain { background: none; color: #1f5c4a; }
-button:disabled { opacity: .5; }
+button:disabled { opacity: .5; cursor: not-allowed; }
 #msg:not(:empty) { background: #fff3cd; padding: 10px; border-radius: 6px; }
+#msg.error:not(:empty) { background: #fde8e8; color: #7f1d1d; }
 #invite { overflow-wrap: anywhere; }
+#people { border: 1px solid #ddd; border-radius: 6px; padding: 8px 10px; display: flex; flex-wrap: wrap; gap: 8px 14px; }
 #gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+#more { margin-top: 12px; }
+.empty { color: #555; font-style: italic; }
+.broken { aspect-ratio: 1; display: grid; place-items: center; padding: 12px; text-align: center; color: #666; background: #eee; font-size: .85rem; }
 figure { margin: 0; background: #fff; border-radius: 8px; overflow: hidden; }
 figure img { width: 100%; aspect-ratio: 1; object-fit: cover; display: block; }
 figcaption { padding: 6px 8px; font-size: .85rem; display: flex; justify-content: space-between; align-items: center; }
