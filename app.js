@@ -16,7 +16,6 @@ let names = {};
 let shown = 0;
 let startSeq = 0;
 let galleryReq = 0;
-let urlsIssuedAt = 0;
 let activeLightboxIdx = -1;
 let uploadCancelled = false;
 let editingProfile = false;
@@ -24,12 +23,23 @@ let previewUrls = [];
 let pendingFiles = [];
 let camStream = null;
 let camFacing = 'environment';
+let camMirrored = false;
 let camCapturedFile = null;
 let camPreviewUrl = null;
+let installPromptEvent = null;
+let hasPendingShare = false;
+let ssOrder = [];
+let ssIndex = 0;
+let ssPlaying = true;
+let ssShuffle = false;
+let ssTimer = null;
+let ssSeq = 0;
 
 const galleryPhotos = [];
 const renderedIds = new Set();
 const fullUrlCache = new Map();
+const thumbIssuedAt = new Map();
+const retriedIds = new Set();
 const reactionState = new Map();
 
 const storeGet = key => { try { return localStorage.getItem(key); } catch { return null; } };
@@ -67,12 +77,47 @@ function buildInviteLink(code) {
 
 function captureInviteFromUrl() {
   if (typeof location === 'undefined' || !location.search) return;
-  const code = new URLSearchParams(location.search).get('invite')?.trim();
+  const params = new URLSearchParams(location.search);
+  const code = params.get('invite')?.trim();
   if (code && UUID_RE.test(code)) {
     storeSet('fg_pending_invite', code);
   }
-  if (code && typeof history !== 'undefined' && typeof history.replaceState === 'function') {
-    history.replaceState(null, '', location.pathname + (location.hash || ''));
+  if (params.get('shared') === '1') {
+    hasPendingShare = true;
+  }
+  if ((code || params.has('shared')) && typeof history !== 'undefined' && typeof history.replaceState === 'function') {
+    params.delete('invite');
+    params.delete('shared');
+    const rest = params.toString();
+    history.replaceState(null, '', location.pathname + (rest ? '?' + rest : '') + (location.hash || ''));
+  }
+}
+
+async function takeSharedPayloadFromDb() {
+  if (typeof indexedDB === 'undefined') return null;
+  const db = await new Promise((resolve, reject) => {
+    const req = indexedDB.open('fg-share-db', 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains('shares')) req.result.createObjectStore('shares');
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  try {
+    const payload = await new Promise((resolve, reject) => {
+      const tx = db.transaction('shares', 'readwrite');
+      const store = tx.objectStore('shares');
+      const getReq = store.get('pending');
+      getReq.onsuccess = () => {
+        const val = getReq.result || null;
+        if (val) store.delete('pending');
+        resolve(val);
+      };
+      getReq.onerror = () => reject(getReq.error);
+    });
+    return payload;
+  } finally {
+    db.close();
   }
 }
 
@@ -128,9 +173,12 @@ function resetGalleryState() {
   galleryPhotos.length = 0;
   renderedIds.clear();
   fullUrlCache.clear();
+  thumbIssuedAt.clear();
+  retriedIds.clear();
   reactionState.clear();
   $('gallery').replaceChildren();
   $('more').hidden = true;
+  $('slideshowBtn').hidden = true;
   $('photoCount').textContent = '';
 }
 
@@ -162,13 +210,148 @@ function closeLightbox() {
   else dlg.open = false;
 }
 
+function openUploadDialog() {
+  const dlg = $('uploadDialog');
+  if (!dlg.open) {
+    if (typeof dlg.showModal === 'function') dlg.showModal();
+    else dlg.open = true;
+  }
+}
+
+function closeUploadDialog() {
+  const dlg = $('uploadDialog');
+  if (dlg.open && typeof dlg.close === 'function') dlg.close();
+  else dlg.open = false;
+}
+
+function clearSlideshowTimer() {
+  if (ssTimer) {
+    clearTimeout(ssTimer);
+    ssTimer = null;
+  }
+}
+
+function closeSlideshow() {
+  ssSeq++;
+  clearSlideshowTimer();
+  $('ssStage').replaceChildren();
+  if (typeof document !== 'undefined' && document.fullscreenElement === $('slideshowDialog')) {
+    document.exitFullscreen?.().catch(() => { });
+  }
+  const dlg = $('slideshowDialog');
+  if (dlg.open && typeof dlg.close === 'function') dlg.close();
+  else dlg.open = false;
+}
+
+function buildSlideshowOrder(keepPhotoId = null) {
+  const indices = galleryPhotos.map((_, i) => i);
+  if (ssShuffle) {
+    for (let i = indices.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [indices[i], indices[j]] = [indices[j], indices[i]];
+    }
+  }
+  if (keepPhotoId) {
+    const cur = indices.findIndex(i => galleryPhotos[i]?.id === keepPhotoId);
+    if (cur > 0) {
+      const [item] = indices.splice(cur, 1);
+      indices.unshift(item);
+    }
+  }
+  return indices;
+}
+
+function scheduleNextSlide() {
+  clearSlideshowTimer();
+  if (!ssPlaying || ssOrder.length <= 1) return;
+  const delay = Math.max(2000, Number($('ssSpeed').value) || 10000);
+  ssTimer = setTimeout(() => stepSlideshow(1), delay);
+}
+
+async function renderSlide(index) {
+  if (!ssOrder.length) return closeSlideshow();
+  const seq = ++ssSeq;
+  clearSlideshowTimer();
+  ssIndex = ((index % ssOrder.length) + ssOrder.length) % ssOrder.length;
+  const photo = galleryPhotos[ssOrder[ssIndex]];
+  if (!photo) return;
+
+  $('ssCounter').textContent = `${ssIndex + 1} / ${ssOrder.length}`;
+  const ownerName = photo.owner_id === me.id ? 'You' : (names[photo.owner_id] || 'Family');
+  const dateText = formatDate(photo.taken_at || photo.created_at);
+  $('ssInfo').textContent = [ownerName, dateText, photo.album, photo.caption].filter(Boolean).join(' · ');
+  $('ssToggle').textContent = ssPlaying ? 'Pause' : 'Play';
+  $('ssStage').replaceChildren(makeUnavailableBox('Loading...'));
+
+  try {
+    const url = await getFullSignedUrl(photo);
+    if (seq !== ssSeq || !$('slideshowDialog').open) return;
+
+    if (!url) {
+      $('ssStage').replaceChildren(makeUnavailableBox('Media unavailable'));
+      scheduleNextSlide();
+      return;
+    }
+
+    if (photo.media_type === 'video') {
+      const video = Object.assign(document.createElement('video'), {
+        src: url,
+        controls: true,
+        autoplay: true,
+        playsInline: true
+      });
+      video.addEventListener('ended', () => { if (ssPlaying && seq === ssSeq) stepSlideshow(1); });
+      video.addEventListener('error', () => { scheduleNextSlide(); });
+      $('ssStage').replaceChildren(video);
+    } else {
+      const img = Object.assign(document.createElement('img'), {
+        src: url,
+        alt: photo.caption || 'Family photo'
+      });
+      img.addEventListener('error', () => { scheduleNextSlide(); });
+      $('ssStage').replaceChildren(img);
+      scheduleNextSlide();
+    }
+
+    // Preload next image for smooth transitions
+    const nextPhoto = galleryPhotos[ssOrder[(ssIndex + 1) % ssOrder.length]];
+    if (nextPhoto && nextPhoto.id !== photo.id && nextPhoto.media_type === 'image') {
+      getFullSignedUrl(nextPhoto).then(nextUrl => {
+        if (nextUrl && typeof Image === 'function') new Image().src = nextUrl;
+      }).catch(() => { });
+    }
+  } catch {
+    if (seq === ssSeq) {
+      $('ssStage').replaceChildren(makeUnavailableBox('Media unavailable'));
+      scheduleNextSlide();
+    }
+  }
+}
+
+function stepSlideshow(delta) {
+  if (!ssOrder.length) return;
+  renderSlide(ssIndex + delta);
+}
+
+function openSlideshow() {
+  if (!galleryPhotos.length) return;
+  ssPlaying = true;
+  ssOrder = buildSlideshowOrder();
+  const dlg = $('slideshowDialog');
+  if (!dlg.open) {
+    if (typeof dlg.showModal === 'function') dlg.showModal();
+    else dlg.open = true;
+  }
+  renderSlide(0);
+}
+
 function openPhotoWindow(url) {
   if (!url) return false;
   const win = typeof window !== 'undefined' && typeof window.open === 'function'
     ? window.open(url, 'familyPhotoWindow', 'popup=yes,width=980,height=760,resizable=yes,scrollbars=yes')
     : null;
   if (!win) return false;
-  try { win.opener = null; } catch {}
+  try { win.opener = null; } catch { }
   return true;
 }
 
@@ -192,6 +375,9 @@ function clearCameraPreview() {
 function closeCamera() {
   stopCameraStream();
   clearCameraPreview();
+  $('camMsg').hidden = true;
+  $('camMsg').textContent = '';
+  $('camShareOptions').hidden = true;
   const dlg = $('cameraDialog');
   if (dlg.open && typeof dlg.close === 'function') dlg.close();
   else dlg.open = false;
@@ -206,10 +392,21 @@ async function startCamera() {
 
   stopCameraStream();
   clearCameraPreview();
+  $('camMsg').hidden = true;
+  $('camMsg').textContent = '';
   $('camVideo').hidden = false;
   $('camPreview').hidden = true;
   $('camSnap').hidden = false;
+  $('camShareOptions').hidden = true;
   $('camAfterSnap').hidden = true;
+
+  const otherCount = syncPeopleCheckboxes($('camPeople'));
+  const selOpt = $('camVisibility').querySelector('option[value="selected"]');
+  if (selOpt) selOpt.disabled = otherCount === 0;
+  $('camAlbum').value = $('album').value;
+  $('camCaption').value = $('caption').value;
+  $('camVisibility').value = (otherCount === 0 && $('visibility').value === 'selected') ? 'family' : $('visibility').value;
+  $('camPeople').hidden = $('camVisibility').value !== 'selected' || otherCount === 0;
 
   const dlg = $('cameraDialog');
   if (!dlg.open) {
@@ -222,6 +419,10 @@ async function startCamera() {
       video: { facingMode: { ideal: camFacing } },
       audio: false
     });
+    const track = camStream.getVideoTracks?.()[0];
+    const actualFacing = track?.getSettings?.().facingMode;
+    camMirrored = actualFacing !== 'environment';
+    $('camVideo').classList.toggle('mirrored', camMirrored);
     $('camVideo').srcObject = camStream;
     await $('camVideo').play?.().catch(() => { });
   } catch (err) {
@@ -243,6 +444,10 @@ async function snapCameraPhoto() {
   canvas.height = h;
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Canvas 2D context is unavailable.');
+  if (camMirrored) {
+    ctx.translate(w, 0);
+    ctx.scale(-1, 1);
+  }
   ctx.drawImage(video, 0, 0, w, h);
 
   const blob = await toJpegBlob(canvas, 0.92);
@@ -259,6 +464,7 @@ async function snapCameraPhoto() {
   $('camVideo').hidden = true;
   $('camPreview').hidden = false;
   $('camSnap').hidden = true;
+  $('camShareOptions').hidden = false;
   $('camAfterSnap').hidden = false;
 }
 
@@ -352,12 +558,29 @@ async function enterFamily() {
 
   await refreshAlbums();
   await loadGallery(true);
+
+  if (hasPendingShare) {
+    hasPendingShare = false;
+    const payload = await takeSharedPayloadFromDb().catch(() => null);
+    if (payload?.files?.length) {
+      const sharedFiles = payload.files.map(f => (
+        typeof File === 'function'
+          ? new File([f.buffer], f.name, { type: f.type, lastModified: f.lastModified })
+          : Object.assign(new Blob([f.buffer], { type: f.type }), { name: f.name, lastModified: f.lastModified })
+      ));
+      addPendingFiles(sharedFiles);
+      if (payload.caption) $('caption').value = payload.caption.slice(0, 300);
+      openUploadDialog();
+      say('Shared media ready! Choose who can see it and tap Upload.');
+    }
+  }
 }
 
 async function start(sessionOverride) {
   const seq = ++startSeq;
   hideAllViews();
   closeLightbox();
+  closeSlideshow();
 
   const session = sessionOverride !== undefined
     ? sessionOverride
@@ -366,6 +589,7 @@ async function start(sessionOverride) {
 
   me = session?.user || null;
   closeCamera();
+  closeUploadDialog();
   setMenuOpen(false);
   $('menuBtn').hidden = !me;
   $('menuFamilySection').hidden = true;
@@ -471,9 +695,9 @@ function updateTileCaption(figure, photo) {
   }
 }
 
-function buildPhotoFigure(photo, thumbUrl) {
-  const figure = document.createElement('figure');
-  figure.dataset.id = photo.id;
+function setFigureMedia(figure, photo, thumbUrl, keyUsed = null) {
+  const existing = figure.querySelector('.thumb-btn, .broken');
+  let node;
 
   if (thumbUrl) {
     const btn = Object.assign(document.createElement('button'), {
@@ -486,7 +710,13 @@ function buildPhotoFigure(photo, thumbUrl) {
       loading: 'lazy',
       alt: photo.caption || 'Family photo'
     });
+    if (keyUsed) img.dataset.key = keyUsed;
     img.addEventListener('error', () => {
+      if (!retriedIds.has(photo.id)) {
+        retriedIds.add(photo.id);
+        recoverTileImage(figure, photo, img.dataset.key || keyUsed);
+        return;
+      }
       img.replaceWith(makeUnavailableBox(photo.media_type === 'video' ? 'Video preview unavailable' : 'Photo unavailable'));
     }, { once: true });
     btn.append(img);
@@ -494,38 +724,121 @@ function buildPhotoFigure(photo, thumbUrl) {
       btn.append(Object.assign(document.createElement('span'), { className: 'badge', textContent: 'Video' }));
     }
     btn.addEventListener('click', () => openLightbox(photo.id));
-    figure.append(btn);
+    node = btn;
   } else {
     const box = makeUnavailableBox(photo.media_type === 'video' ? 'Video' : 'Photo unavailable');
     box.style.cursor = 'pointer';
     box.addEventListener('click', () => openLightbox(photo.id));
-    figure.append(box);
+    node = box;
   }
 
+  if (existing) existing.replaceWith(node);
+  else figure.prepend(node);
+}
+
+function buildPhotoFigure(photo, thumbUrl, keyUsed) {
+  const figure = document.createElement('figure');
+  figure.dataset.id = photo.id;
   figure.append(document.createElement('figcaption'));
+  setFigureMedia(figure, photo, thumbUrl, keyUsed);
   updateTileCaption(figure, photo);
   return figure;
 }
 
-async function signKeys(keys) {
-  if (!keys.length) return [];
-  const data = await run(sb.storage.from('photos').createSignedUrls(keys, SIGNED_URL_TTL));
-  urlsIssuedAt = Date.now();
-  return data;
+async function signKeysMap(keys) {
+  const unique = [...new Set(keys.filter(Boolean))];
+  const map = new Map();
+  if (!unique.length) return map;
+  const data = await run(sb.storage.from('photos').createSignedUrls(unique, SIGNED_URL_TTL));
+  (data || []).forEach((item, i) => {
+    const key = item?.path || unique[i];
+    if (key) map.set(key, item?.signedUrl || null);
+  });
+  return map;
 }
 
-async function refreshVisibleUrls() {
+async function resolveGridUrls(photos) {
+  const primaryKeys = photos.map(p => p.thumb_key || (p.media_type === 'image' ? p.file_key : null));
+  const urlMap = await signKeysMap(primaryKeys);
+
+  // Fall back to full image if a thumbnail object is missing or unreadable
+  const fallbackKeys = photos
+    .filter(p => p.media_type === 'image' && p.thumb_key && !urlMap.get(p.thumb_key))
+    .map(p => p.file_key);
+  if (fallbackKeys.length) {
+    const fbMap = await signKeysMap(fallbackKeys);
+    for (const [k, v] of fbMap) urlMap.set(k, v);
+  }
+  return urlMap;
+}
+
+async function recoverTileImage(figure, photo, failedKey) {
+  try {
+    await sb.auth.getSession().catch(() => { });
+    const tryKeys = [];
+    if (failedKey === photo.file_key) {
+      if (photo.media_type === 'image') tryKeys.push(photo.file_key);
+      if (photo.thumb_key) tryKeys.push(photo.thumb_key);
+    } else {
+      if (photo.thumb_key) tryKeys.push(photo.thumb_key);
+      if (photo.media_type === 'image') tryKeys.push(photo.file_key);
+    }
+
+    const map = await signKeysMap(tryKeys);
+    const chosenKey = tryKeys.find(k => map.get(k));
+    const freshUrl = chosenKey ? map.get(chosenKey) : null;
+    if (!freshUrl || !figure.isConnected) {
+      const img = figure.querySelector('img');
+      if (img) img.replaceWith(makeUnavailableBox(photo.media_type === 'video' ? 'Video preview unavailable' : 'Photo unavailable'));
+      return;
+    }
+
+    thumbIssuedAt.set(photo.id, Date.now());
+    if (chosenKey === photo.file_key) fullUrlCache.set(photo.file_key, { url: freshUrl, issuedAt: Date.now() });
+    setFigureMedia(figure, photo, freshUrl, chosenKey);
+  } catch {
+    const img = figure.querySelector('img');
+    if (img) img.replaceWith(makeUnavailableBox(photo.media_type === 'video' ? 'Video preview unavailable' : 'Photo unavailable'));
+  }
+}
+
+async function refreshStaleUrls(force = false) {
   if (!galleryPhotos.length) return;
-  const keys = galleryPhotos.map(p => p.thumb_key || p.file_key);
-  const links = await signKeys(keys);
-  fullUrlCache.clear();
-  galleryPhotos.forEach((photo, i) => {
-    const url = links?.[i]?.signedUrl;
-    if (!url) return;
-    if (!photo.thumb_key) fullUrlCache.set(photo.file_key, url);
-    const img = $('gallery').querySelector(`figure[data-id="${photo.id}"] img`);
-    if (img) img.src = url;
+  const now = Date.now();
+  const stale = galleryPhotos.filter(p => {
+    if (p.media_type === 'video' && !p.thumb_key) return false;
+    const figure = $('gallery').querySelector(`figure[data-id="${p.id}"]`);
+    if (figure && !figure.querySelector('img')) return true;
+    const issued = thumbIssuedAt.get(p.id) || 0;
+    return force || (now - issued >= SIGNED_REFRESH_MS);
   });
+  if (!stale.length) return;
+
+  await sb.auth.getSession().catch(() => { });
+  const urlMap = await resolveGridUrls(stale);
+  const refreshedAt = Date.now();
+
+  for (const photo of stale) {
+    const keyUsed = photo.thumb_key && urlMap.get(photo.thumb_key)
+      ? photo.thumb_key
+      : (photo.media_type === 'image' ? photo.file_key : null);
+    const url = keyUsed ? urlMap.get(keyUsed) : null;
+    if (!url) continue;
+
+    retriedIds.delete(photo.id);
+    thumbIssuedAt.set(photo.id, refreshedAt);
+    if (keyUsed === photo.file_key) fullUrlCache.set(photo.file_key, { url, issuedAt: refreshedAt });
+
+    const figure = $('gallery').querySelector(`figure[data-id="${photo.id}"]`);
+    if (!figure) continue;
+    const img = figure.querySelector('img');
+    if (img) {
+      img.dataset.key = keyUsed;
+      img.src = url;
+    } else {
+      setFigureMedia(figure, photo, url, keyUsed);
+    }
+  }
 }
 
 async function loadGallery(reset) {
@@ -556,8 +869,8 @@ async function loadGallery(reset) {
   const fresh = photos.filter(p => !renderedIds.has(p.id));
   if (!fresh.length) return;
 
-  const [links, reactions] = await Promise.all([
-    signKeys(fresh.map(p => p.thumb_key || p.file_key)),
+  const [urlMap, reactions] = await Promise.all([
+    resolveGridUrls(fresh),
     run(sb.from('photo_reactions').select('photo_id, user_id').in('photo_id', fresh.map(p => p.id)))
   ]);
   if (req !== galleryReq) return;
@@ -573,23 +886,33 @@ async function loadGallery(reset) {
   const emptyEl = $('gallery').querySelector('.empty');
   if (emptyEl) emptyEl.remove();
 
-  fresh.forEach((photo, i) => {
+  const issuedAt = Date.now();
+  for (const photo of fresh) {
     renderedIds.add(photo.id);
     galleryPhotos.push(photo);
-    const signedUrl = links?.[i]?.signedUrl || null;
-    if (signedUrl && !photo.thumb_key) fullUrlCache.set(photo.file_key, signedUrl);
-    $('gallery').append(buildPhotoFigure(photo, signedUrl));
-  });
+    const keyUsed = photo.thumb_key && urlMap.get(photo.thumb_key)
+      ? photo.thumb_key
+      : (photo.media_type === 'image' ? photo.file_key : null);
+    const signedUrl = keyUsed ? urlMap.get(keyUsed) || null : null;
+    if (signedUrl) {
+      thumbIssuedAt.set(photo.id, issuedAt);
+      if (keyUsed === photo.file_key) fullUrlCache.set(photo.file_key, { url: signedUrl, issuedAt });
+    }
+    $('gallery').append(buildPhotoFigure(photo, signedUrl, keyUsed));
+  }
 
   $('photoCount').textContent = `${galleryPhotos.length} shown`;
+  $('slideshowBtn').hidden = !galleryPhotos.length;
 }
 
-async function getFullSignedUrl(photo) {
-  if (fullUrlCache.has(photo.file_key) && Date.now() - urlsIssuedAt < SIGNED_REFRESH_MS) {
-    return fullUrlCache.get(photo.file_key);
+async function getFullSignedUrl(photo, forceFresh = false) {
+  const cached = fullUrlCache.get(photo.file_key);
+  if (!forceFresh && cached && Date.now() - cached.issuedAt < SIGNED_REFRESH_MS) {
+    return cached.url;
   }
+  await sb.auth.getSession().catch(() => { });
   const { signedUrl } = await run(sb.storage.from('photos').createSignedUrl(photo.file_key, SIGNED_URL_TTL));
-  if (signedUrl) fullUrlCache.set(photo.file_key, signedUrl);
+  if (signedUrl) fullUrlCache.set(photo.file_key, { url: signedUrl, issuedAt: Date.now() });
   return signedUrl;
 }
 
@@ -694,8 +1017,20 @@ async function openLightbox(photoId) {
         alt: photo.caption || 'Family photo',
         title: 'Click to open in new window'
       });
+      let retriedLightbox = false;
+      img.addEventListener('error', async () => {
+        if (!retriedLightbox) {
+          retriedLightbox = true;
+          const fresh = await getFullSignedUrl(photo, true).catch(() => null);
+          if (fresh && activeLightboxIdx === idx) {
+            img.src = fresh;
+            return;
+          }
+        }
+        img.replaceWith(makeUnavailableBox('Media unavailable'));
+      });
       img.addEventListener('click', () => {
-        if (!openPhotoWindow(fullUrl)) say('Allow popups for this site to open photos in a new window.', true);
+        if (!openPhotoWindow(img.src)) say('Allow popups for this site to open photos in a new window.', true);
       });
       $('lbStage').replaceChildren(img);
     }
@@ -889,14 +1224,14 @@ function renderPreviews(files) {
   }
 }
 
-async function uploadFiles(files) {
-  const visibility = $('visibility').value;
-  const chosen = [...$('people').querySelectorAll('input:checked')].map(box => box.value);
+async function uploadFiles(files, opts = null) {
+  const visibility = opts ? opts.visibility : $('visibility').value;
+  const chosen = opts ? (opts.chosen || []) : [...$('people').querySelectorAll('input:checked')].map(box => box.value);
   if (visibility === 'selected' && !chosen.length) throw new Error('Choose at least one person.');
   if (!files.length) throw new Error('Choose or take at least one photo or video.');
 
-  const album = $('album').value.trim() || null;
-  const caption = $('caption').value.trim() || null;
+  const album = opts ? opts.album : ($('album').value.trim() || null);
+  const caption = opts ? opts.caption : ($('caption').value.trim() || null);
   uploadCancelled = false;
   $('cancelUpload').hidden = false;
   $('cancelUpload').disabled = false;
@@ -972,6 +1307,7 @@ async function uploadFiles(files) {
     $('upload').reset();
     $('people').hidden = true;
     clearPreviews();
+    if (!uploadCancelled) closeUploadDialog();
     say(uploadCancelled ? `Cancelled after uploading ${completed} item(s).` : 'Uploaded.');
   } finally {
     $('cancelUpload').hidden = true;
@@ -1148,6 +1484,11 @@ function bindEvents() {
     $('lbPeople').hidden = e.target.value !== 'selected';
   });
 
+  $('openUploadBtn').addEventListener('click', openUploadDialog);
+  $('quickCameraBtn').addEventListener('click', () => startCamera().catch(err => say(err?.message || 'Could not open camera.', true)));
+  $('uploadClose').addEventListener('click', closeUploadDialog);
+  $('uploadDialog').addEventListener('click', e => { if (e.target === $('uploadDialog')) closeUploadDialog(); });
+
   $('chooseFilesBtn').addEventListener('click', () => $('files').click());
   $('takePhotoBtn').addEventListener('click', () => startCamera().catch(err => say(err?.message || 'Could not open camera.', true)));
   $('clearFilesBtn').addEventListener('click', () => clearPreviews());
@@ -1161,6 +1502,10 @@ function bindEvents() {
   });
 
   $('camClose').addEventListener('click', closeCamera);
+  $('camMirror').addEventListener('click', () => {
+    camMirrored = !camMirrored;
+    $('camVideo').classList.toggle('mirrored', camMirrored);
+  });
   $('cameraDialog').addEventListener('click', e => { if (e.target === $('cameraDialog')) closeCamera(); });
   on($('camFlip'), 'click', async () => {
     camFacing = camFacing === 'environment' ? 'user' : 'environment';
@@ -1168,24 +1513,39 @@ function bindEvents() {
   });
   on($('camSnap'), 'click', () => snapCameraPhoto());
   on($('camRetake'), 'click', () => startCamera());
+  $('camVisibility').addEventListener('change', e => {
+    $('camPeople').hidden = e.target.value !== 'selected';
+    $('camMsg').hidden = true;
+  });
+
   $('camQueue').addEventListener('click', () => {
     if (camCapturedFile) addPendingFiles([camCapturedFile]);
+    $('album').value = $('camAlbum').value;
+    $('caption').value = $('camCaption').value;
+    $('visibility').value = $('camVisibility').value;
+    const picked = new Set([...$('camPeople').querySelectorAll('input:checked')].map(b => b.value));
+    syncPeopleCheckboxes($('people'), picked);
+    $('people').hidden = $('visibility').value !== 'selected';
     closeCamera();
+    openUploadDialog();
   });
   on($('camSend'), 'click', async () => {
     if (!camCapturedFile) return;
-    const visibility = $('visibility').value;
-    const chosen = [...$('people').querySelectorAll('input:checked')].map(box => box.value);
+    const visibility = $('camVisibility').value;
+    const chosen = [...$('camPeople').querySelectorAll('input:checked')].map(box => box.value);
     if (visibility === 'selected' && !chosen.length) {
-      closeCamera();
-      throw new Error('Choose at least one person.');
+      $('camMsg').textContent = 'Choose at least one person.';
+      $('camMsg').hidden = false;
+      return;
     }
+    const album = $('camAlbum').value.trim() || null;
+    const caption = $('camCaption').value.trim() || null;
     const file = camCapturedFile;
     closeCamera();
     const btn = $('uploadBtn');
     btn.disabled = true;
     try {
-      await uploadFiles([file]);
+      await uploadFiles([file], { visibility, chosen, album, caption });
     } finally {
       btn.disabled = false;
     }
@@ -1209,6 +1569,22 @@ function bindEvents() {
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape' && !$('menuPanel').hidden) setMenuOpen(false);
     if (e.key === 'Escape' && $('cameraDialog').open) closeCamera();
+    if (e.key === 'Escape' && $('uploadDialog').open) closeUploadDialog();
+    if ($('slideshowDialog').open) {
+      if (e.key === 'Escape') closeSlideshow();
+      else if (e.key === 'ArrowLeft') stepSlideshow(-1);
+      else if (e.key === 'ArrowRight') stepSlideshow(1);
+      else if (e.key === ' ') {
+        e.preventDefault();
+        ssPlaying = !ssPlaying;
+        $('ssToggle').textContent = ssPlaying ? 'Pause' : 'Play';
+        if (ssPlaying) scheduleNextSlide();
+        else clearSlideshowTimer();
+      } else if (e.key === 'f' || e.key === 'F') {
+        $('ssFullscreen').click();
+      }
+      return;
+    }
     if (!$('lightbox').open) return;
     if (e.key === 'Escape') closeLightbox();
     else if (e.key === 'ArrowLeft' && activeLightboxIdx > 0) openLightbox(galleryPhotos[activeLightboxIdx - 1].id);
@@ -1236,11 +1612,11 @@ function bindEvents() {
     const photo = galleryPhotos[activeLightboxIdx];
     if (!photo) return;
     const cached = fullUrlCache.get(photo.file_key);
-    if (cached) {
-      if (!openPhotoWindow(cached)) say('Allow popups for this site to open photos in a new window.', true);
+    if (cached && Date.now() - cached.issuedAt < SIGNED_REFRESH_MS) {
+      if (!openPhotoWindow(cached.url)) say('Allow popups for this site to open photos in a new window.', true);
       return;
     }
-    getFullSignedUrl(photo)
+    getFullSignedUrl(photo, true)
       .then(url => {
         if (!openPhotoWindow(url)) say('Allow popups for this site to open photos in a new window.', true);
       })
@@ -1313,48 +1689,122 @@ function bindEvents() {
     shown = Math.max(0, shown - 1);
     $('gallery').querySelector(`figure[data-id="${photo.id}"]`)?.remove();
     $('photoCount').textContent = galleryPhotos.length ? `${galleryPhotos.length} shown` : '';
+    $('slideshowBtn').hidden = !galleryPhotos.length;
     closeLightbox();
     showEmptyStateIfNeeded();
     await refreshAlbums().catch(() => { });
     if (storageErr) say('Removed from gallery, but storage cleanup failed: ' + storageErr.message, true);
   });
 
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && family && !$('app').hidden && Date.now() - urlsIssuedAt > SIGNED_REFRESH_MS) {
-      refreshVisibleUrls().catch(() => { });
+  $('slideshowBtn').addEventListener('click', openSlideshow);
+  $('ssClose').addEventListener('click', closeSlideshow);
+  $('ssPrev').addEventListener('click', () => stepSlideshow(-1));
+  $('ssNext').addEventListener('click', () => stepSlideshow(1));
+  $('ssToggle').addEventListener('click', () => {
+    ssPlaying = !ssPlaying;
+    $('ssToggle').textContent = ssPlaying ? 'Pause' : 'Play';
+    if (ssPlaying) scheduleNextSlide();
+    else clearSlideshowTimer();
+  });
+  $('ssSpeed').addEventListener('change', () => { if (ssPlaying) scheduleNextSlide(); });
+  $('ssShuffle').addEventListener('click', () => {
+    ssShuffle = !ssShuffle;
+    $('ssShuffle').textContent = `Shuffle: ${ssShuffle ? 'On' : 'Off'}`;
+    const curId = galleryPhotos[ssOrder[ssIndex]]?.id || null;
+    ssOrder = buildSlideshowOrder(curId);
+    ssIndex = 0;
+    $('ssCounter').textContent = `${ssIndex + 1} / ${ssOrder.length}`;
+  });
+  $('ssFullscreen').addEventListener('click', () => {
+    if (typeof document === 'undefined') return;
+    if (document.fullscreenElement) document.exitFullscreen?.().catch(() => { });
+    else $('slideshowDialog').requestFullscreen?.().catch(() => { });
+  });
+
+  on($('installBtn'), 'click', async () => {
+    setMenuOpen(false);
+    if (!installPromptEvent) return;
+    installPromptEvent.prompt();
+    const { outcome } = await installPromptEvent.userChoice.catch(() => ({ outcome: 'dismissed' }));
+    if (outcome === 'accepted') {
+      installPromptEvent = null;
+      $('installBtn').hidden = true;
     }
   });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && family && !$('app').hidden) {
+      refreshStaleUrls().catch(() => { });
+    }
+  });
+
+  if (typeof setInterval === 'function') {
+    setInterval(() => {
+      if (family && !$('app').hidden && (typeof document === 'undefined' || document.visibilityState !== 'hidden')) {
+        refreshStaleUrls().catch(() => { });
+      }
+    }, 5 * 60 * 1000);
+  }
+}
+
+function initPwa() {
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && typeof location !== 'undefined' && location.protocol?.startsWith('http')) {
+    navigator.serviceWorker.register('./sw.js').catch(() => { });
+  }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('beforeinstallprompt', e => {
+      e.preventDefault();
+      installPromptEvent = e;
+      $('installBtn').hidden = false;
+    });
+    window.addEventListener('appinstalled', () => {
+      installPromptEvent = null;
+      $('installBtn').hidden = true;
+      say('App installed.');
+    });
+  }
 }
 
 function init() {
-  if (typeof supabase === 'undefined' || typeof SUPABASE_URL === 'undefined' || typeof SUPABASE_KEY === 'undefined') {
-    say('App configuration or Supabase library failed to load.', true);
-    return;
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('error', e => {
+      if (e?.message && e.message !== 'Script error.' && !$('msg')?.textContent) say(e.message, true);
+    });
   }
 
-  sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
-  captureInviteFromUrl();
-  bindEvents();
-
-  sb.auth.onAuthStateChange((event, session) => {
-    if (event === 'INITIAL_SESSION' || event === 'TOKEN_REFRESHED') return;
-    if (event === 'PASSWORD_RECOVERY') {
-      me = session?.user || null;
-      hideAllViews();
-      $('logout').hidden = !me;
-      $('recovery').hidden = false;
+  try {
+    if (typeof supabase === 'undefined' || typeof SUPABASE_URL === 'undefined' || typeof SUPABASE_KEY === 'undefined') {
+      say('App configuration or Supabase library failed to load.', true);
       return;
     }
-    if (event === 'SIGNED_OUT') {
-      if (me) start(null).catch(err => say(err?.message || 'Failed to sign out.', true));
-      return;
-    }
-    if ((event === 'SIGNED_IN' || event === 'USER_UPDATED') && session?.user?.id !== me?.id) {
-      start(session).catch(err => say(err?.message || 'Failed to load session.', true));
-    }
-  });
 
-  start().catch(err => say(err?.message || 'Failed to start app.', true));
+    sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+    captureInviteFromUrl();
+    bindEvents();
+    initPwa();
+
+    sb.auth.onAuthStateChange((event, session) => {
+      if (event === 'INITIAL_SESSION' || event === 'TOKEN_REFRESHED') return;
+      if (event === 'PASSWORD_RECOVERY') {
+        me = session?.user || null;
+        hideAllViews();
+        $('logout').hidden = !me;
+        $('recovery').hidden = false;
+        return;
+      }
+      if (event === 'SIGNED_OUT') {
+        if (me) start(null).catch(err => say(err?.message || 'Failed to sign out.', true));
+        return;
+      }
+      if ((event === 'SIGNED_IN' || event === 'USER_UPDATED') && session?.user?.id !== me?.id) {
+        start(session).catch(err => say(err?.message || 'Failed to load session.', true));
+      }
+    });
+
+    start().catch(err => say(err?.message || 'Failed to start app.', true));
+  } catch (err) {
+    say((err?.message || 'Failed to initialize app.') + ' Try hard-refreshing (Ctrl+Shift+R).', true);
+  }
 }
 
 init();

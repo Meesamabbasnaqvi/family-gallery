@@ -1,0 +1,94 @@
+const CACHE_NAME = 'family-gallery-shell-v1';
+const SHELL_ASSETS = [
+  './',
+  './index.html',
+  './style.css?v=8',
+  './config.js?v=8',
+  './app.js?v=8',
+  './manifest.webmanifest',
+  './icons/icon-192.png',
+  './icons/icon-512.png'
+];
+
+self.addEventListener('install', event => {
+  event.waitUntil(
+    caches.open(CACHE_NAME).then(cache => cache.addAll(SHELL_ASSETS)).catch(() => { })
+  );
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', event => {
+  event.waitUntil(
+    caches.keys().then(keys =>
+      Promise.all(keys.filter(k => k !== CACHE_NAME).map(k => caches.delete(k)))
+    )
+  );
+  self.clients.claim();
+});
+
+function openShareDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('fg-share-db', 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains('shares')) {
+        req.result.createObjectStore('shares');
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function saveSharedPayload(payload) {
+  const db = await openShareDb();
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction('shares', 'readwrite');
+    tx.objectStore('shares').put(payload, 'pending');
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  db.close();
+}
+
+self.addEventListener('fetch', event => {
+  const { request } = event;
+  const url = new URL(request.url);
+
+  // Intercept Android PWA Share Target POST and redirect back into the app
+  if (request.method === 'POST' && url.origin === self.location.origin) {
+    event.respondWith((async () => {
+      try {
+        const form = await request.formData();
+        const files = form.getAll('media').filter(f => f && typeof f.arrayBuffer === 'function');
+        const serialized = await Promise.all(files.map(async f => ({
+          name: f.name || `shared-${Date.now()}.jpg`,
+          type: f.type || 'image/jpeg',
+          lastModified: f.lastModified || Date.now(),
+          buffer: await f.arrayBuffer()
+        })));
+        const caption = [form.get('title'), form.get('text')]
+          .map(v => (typeof v === 'string' ? v.trim() : ''))
+          .filter(Boolean)
+          .join(' — ');
+        await saveSharedPayload({ files: serialized, caption, savedAt: Date.now() });
+      } catch { }
+      return Response.redirect('./?shared=1', 303);
+    })());
+    return;
+  }
+
+  if (request.method !== 'GET' || url.origin !== self.location.origin) return;
+
+  // Network-first for app shell so updates apply immediately while keeping offline shell
+  event.respondWith(
+    fetch(request)
+      .then(res => {
+        if (res && res.ok) {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then(c => c.put(request, copy)).catch(() => { });
+        }
+        return res;
+      })
+      .catch(() => caches.match(request))
+  );
+});

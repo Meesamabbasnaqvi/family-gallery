@@ -4,8 +4,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#1f5c4a">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <title>Family gallery</title>
-  <link rel="stylesheet" href="style.css">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="icon" type="image/png" href="icons/icon-192.png">
+  <link rel="stylesheet" href="style.css?v=8">
 </head>
 
 <body>
@@ -39,6 +45,7 @@
         </div>
         <div class="row between">
           <button id="editProfileBtn" type="button" class="plain" hidden></button>
+          <button id="installBtn" type="button" class="plain" hidden>Install app</button>
           <button id="logout" type="button" class="plain danger" hidden>Log out</button>
         </div>
       </div>
@@ -89,40 +96,9 @@
     <button id="cancelSetup" type="button" class="plain" hidden>Back to gallery</button>
   </section>
 
-  <main id="app" class="app-layout" hidden>
-    <aside class="sidebar">
-      <form id="upload" class="card">
-        <h2>Add memories</h2>
-        <div class="row">
-          <button id="chooseFilesBtn" type="button" class="plain">Choose files</button>
-          <button id="takePhotoBtn" type="button">Take photo</button>
-          <button id="clearFilesBtn" type="button" class="plain danger" hidden>Clear</button>
-        </div>
-        <input id="files" type="file" accept="image/*,video/mp4,video/webm,video/quicktime" multiple hidden>
-        <input id="cameraFile" type="file" accept="image/*" capture="environment" hidden>
-        <div id="uploadPreview" class="preview-strip" hidden></div>
-        <input id="album" list="albumList" placeholder="Album / event (optional)" maxlength="80">
-        <input id="caption" placeholder="Caption (optional)" maxlength="300">
-        <datalist id="albumList"></datalist>
-        <label class="stack">Who can see these?
-          <select id="visibility">
-            <option value="private">Only me</option>
-            <option value="family">Whole family</option>
-            <option value="selected">Selected people</option>
-          </select>
-        </label>
-        <fieldset id="people" hidden>
-          <legend>Send to</legend>
-        </fieldset>
-        <div class="row">
-          <button id="uploadBtn">Upload</button>
-          <button id="cancelUpload" type="button" class="plain danger" hidden>Cancel</button>
-        </div>
-      </form>
-    </aside>
-
-    <section class="content">
-      <div id="filters" class="filter-bar row between">
+  <main id="app" hidden>
+    <div id="filters" class="filter-bar row between">
+      <div class="row">
         <label class="row">Album:
           <select id="albumFilter">
             <option value="">All photos</option>
@@ -130,11 +106,50 @@
         </label>
         <span id="photoCount" class="muted"></span>
       </div>
+      <div class="row">
+        <button id="slideshowBtn" type="button" class="plain" hidden>Slideshow</button>
+        <button id="openUploadBtn" type="button">+ Add memories</button>
+        <button id="quickCameraBtn" type="button" class="plain">Camera</button>
+      </div>
+    </div>
 
-      <div id="gallery"></div>
-      <button id="more" type="button" class="plain" hidden>Load more</button>
-    </section>
+    <div id="gallery"></div>
+    <button id="more" type="button" class="plain" hidden>Load more</button>
   </main>
+
+  <dialog id="uploadDialog">
+    <div class="lb-head row between">
+      <h2>Add memories</h2>
+      <button id="uploadClose" type="button" class="plain" aria-label="Close">&times;</button>
+    </div>
+    <form id="upload" class="stack">
+      <div class="row">
+        <button id="chooseFilesBtn" type="button" class="plain">Choose files</button>
+        <button id="takePhotoBtn" type="button">Take photo</button>
+        <button id="clearFilesBtn" type="button" class="plain danger" hidden>Clear</button>
+      </div>
+      <input id="files" type="file" accept="image/*,video/mp4,video/webm,video/quicktime" multiple hidden>
+      <input id="cameraFile" type="file" accept="image/*" capture="environment" hidden>
+      <div id="uploadPreview" class="preview-strip" hidden></div>
+      <input id="album" list="albumList" placeholder="Album / event (optional)" maxlength="80">
+      <input id="caption" placeholder="Caption (optional)" maxlength="300">
+      <datalist id="albumList"></datalist>
+      <label class="stack">Who can see these?
+        <select id="visibility">
+          <option value="private">Only me</option>
+          <option value="family">Whole family</option>
+          <option value="selected">Selected people</option>
+        </select>
+      </label>
+      <fieldset id="people" hidden>
+        <legend>Send to</legend>
+      </fieldset>
+      <div class="row">
+        <button id="uploadBtn">Upload</button>
+        <button id="cancelUpload" type="button" class="plain danger" hidden>Cancel</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="lightbox">
     <div class="lb-head row between">
@@ -189,6 +204,7 @@
     <div class="lb-head row between">
       <strong>Camera</strong>
       <div class="row">
+        <button id="camMirror" type="button" class="plain">Mirror</button>
         <button id="camFlip" type="button" class="plain">Flip camera</button>
         <button id="camClose" type="button" class="plain" aria-label="Close">&times;</button>
       </div>
@@ -196,6 +212,21 @@
     <div class="cam-stage">
       <video id="camVideo" autoplay playsinline muted></video>
       <img id="camPreview" alt="Captured photo preview" hidden>
+    </div>
+    <p id="camMsg" class="err-inline" hidden></p>
+    <div id="camShareOptions" class="stack cam-actions" hidden>
+      <input id="camAlbum" list="albumList" placeholder="Album / event (optional)" maxlength="80">
+      <input id="camCaption" placeholder="Caption (optional)" maxlength="300">
+      <label class="stack">Who can see this?
+        <select id="camVisibility">
+          <option value="private">Only me</option>
+          <option value="family">Whole family</option>
+          <option value="selected">Selected people</option>
+        </select>
+      </label>
+      <fieldset id="camPeople" hidden>
+        <legend>Send to</legend>
+      </fieldset>
     </div>
     <div class="row between cam-actions">
       <button id="camSnap" type="button">Take photo</button>
@@ -207,9 +238,33 @@
     </div>
   </dialog>
 
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script src="config.js"></script>
-  <script src="app.js"></script>
+  <dialog id="slideshowDialog" class="slideshow-dialog">
+    <div id="ssStage" class="ss-stage"></div>
+    <div class="ss-overlay row between">
+      <div class="ss-meta">
+        <strong id="ssCounter"></strong>
+        <span id="ssInfo" class="muted"></span>
+      </div>
+      <div class="row">
+        <button id="ssPrev" type="button" class="plain" aria-label="Previous">&larr;</button>
+        <button id="ssToggle" type="button">Pause</button>
+        <button id="ssNext" type="button" class="plain" aria-label="Next">&rarr;</button>
+        <select id="ssSpeed" aria-label="Slide duration">
+          <option value="5000">5s</option>
+          <option value="10000" selected>10s</option>
+          <option value="30000">30s</option>
+          <option value="60000">60s</option>
+        </select>
+        <button id="ssShuffle" type="button" class="plain">Shuffle: Off</button>
+        <button id="ssFullscreen" type="button" class="plain">Fullscreen</button>
+        <button id="ssClose" type="button" class="plain" aria-label="Close">&times;</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2" crossorigin="anonymous"></script>
+  <script src="config.js?v=8"></script>
+  <script src="app.js?v=8"></script>
 </body>
 
 </html>
