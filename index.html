@@ -19,9 +19,10 @@
         aria-label="Open menu" hidden>&#9776;</button>
       <div id="menuPanel" class="menu-panel card" hidden>
         <div id="menuFamilySection" class="stack" hidden>
-          <div class="row between">
-            <strong id="familyTitle"></strong>
-            <button id="copyInvite" type="button" class="plain">Copy invite</button>
+          <strong id="familyTitle"></strong>
+          <div class="row">
+            <button id="copyInvite" type="button" class="plain">Copy invite link</button>
+            <button id="copyInviteCode" type="button" class="plain">Copy code</button>
           </div>
           <select id="familySelect" aria-label="Switch family" hidden></select>
           <p id="invite" class="muted"></p>
@@ -46,6 +47,7 @@
   <p id="msg" role="status"></p>
 
   <form id="auth" class="card" hidden>
+    <p id="inviteBanner" class="muted" hidden>You were invited to a family. Log in or create an account to join.</p>
     <input id="email" type="email" placeholder="Email" autocomplete="email" required>
     <input id="password" type="password" placeholder="Password (8+ characters)" minlength="8"
       autocomplete="current-password" required>
@@ -149,7 +151,7 @@
         <div id="lbMeta" class="muted"></div>
         <div class="row">
           <button id="lbLike" type="button" class="plain"></button>
-
+          <button id="lbWindow" type="button" class="plain">New window</button>
           <button id="lbDownload" type="button" class="plain">Download</button>
         </div>
       </div>

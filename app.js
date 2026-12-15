@@ -57,6 +57,41 @@ function authRedirectOptions() {
   return undefined;
 }
 
+function buildInviteLink(code) {
+  if (!code) return '';
+  if (typeof location !== 'undefined' && location.protocol?.startsWith('http')) {
+    return `${location.origin}${location.pathname}?invite=${encodeURIComponent(code)}`;
+  }
+  return code;
+}
+
+function captureInviteFromUrl() {
+  if (typeof location === 'undefined' || !location.search) return;
+  const code = new URLSearchParams(location.search).get('invite')?.trim();
+  if (code && UUID_RE.test(code)) {
+    storeSet('fg_pending_invite', code);
+  }
+  if (code && typeof history !== 'undefined' && typeof history.replaceState === 'function') {
+    history.replaceState(null, '', location.pathname + (location.hash || ''));
+  }
+}
+
+async function copyText(text, successMsg, fallbackLabel) {
+  if (!text) return;
+  if (navigator?.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    say(successMsg);
+  } else {
+    say(`${fallbackLabel}: ${text}`);
+  }
+}
+
+function updateInviteDisplay() {
+  const link = buildInviteLink(family?.invite_code);
+  const label = link.includes('?invite=') ? 'Invite link' : 'Invite code';
+  $('invite').textContent = `${label} (share only with family): ${link}`;
+}
+
 // Supabase returns errors instead of throwing them, so turn them into exceptions
 async function run(request) {
   const { data, error } = await request;
@@ -127,6 +162,15 @@ function closeLightbox() {
   else dlg.open = false;
 }
 
+function openPhotoWindow(url) {
+  if (!url) return false;
+  const win = typeof window !== 'undefined' && typeof window.open === 'function'
+    ? window.open(url, 'familyPhotoWindow', 'popup=yes,width=980,height=760,resizable=yes,scrollbars=yes')
+    : null;
+  if (!win) return false;
+  try { win.opener = null; } catch {}
+  return true;
+}
 
 function stopCameraStream() {
   if (camStream) {
@@ -294,7 +338,7 @@ async function enterFamily() {
   $('familyTitle').textContent = family.name;
   $('familyBadge').textContent = family.name;
   $('menuFamilySection').hidden = false;
-  $('invite').textContent = `Invite code (share only with family): ${family.invite_code}`;
+  updateInviteDisplay();
 
   const members = await run(sb.from('members').select('user_id, profiles(name)').eq('family_id', family.id));
   names = Object.fromEntries(members.map(m => [m.user_id, m.profiles?.name || 'Member']));
@@ -337,6 +381,7 @@ async function start(sessionOverride) {
     names = {};
     resetGalleryState();
     $('resend').hidden = true;
+    $('inviteBanner').hidden = !storeGet('fg_pending_invite');
     $('auth').hidden = false;
     if (typeof location !== 'undefined' && location.protocol === 'file:') {
       say('Open this app via http://localhost or HTTPS (not file://) so sign-in and confirmation links work properly.');
@@ -356,6 +401,21 @@ async function start(sessionOverride) {
 
   $('editProfileBtn').textContent = myProfile.name;
   $('editProfileBtn').hidden = false;
+
+  const pendingInvite = storeGet('fg_pending_invite');
+  if (pendingInvite) {
+    storeSet('fg_pending_invite', null);
+    if (UUID_RE.test(pendingInvite)) {
+      try {
+        const joinedId = await run(sb.rpc('join_family', { code: pendingInvite }));
+        if (joinedId) storeSet('fg_family_id', joinedId);
+        say('Joined family via invite link.');
+      } catch (err) {
+        say(err?.message || 'Invite link is invalid or expired.', true);
+      }
+      if (seq !== startSeq) return;
+    }
+  }
 
   families = await run(sb.from('families').select('id, name, invite_code, created_by').order('name'));
   if (seq !== startSeq) return;
@@ -1027,22 +1087,20 @@ function bindEvents() {
     try { await enterFamily(); } catch (err) { say(err?.message || 'Failed to switch family.', true); }
   });
 
-  on($('copyInvite'), 'click', async () => {
-    if (!family?.invite_code) return;
-    if (navigator?.clipboard?.writeText) {
-      await navigator.clipboard.writeText(family.invite_code);
-      say('Invite code copied.');
-    } else {
-      say(`Invite code: ${family.invite_code}`);
-    }
-  });
+  on($('copyInvite'), 'click', () =>
+    copyText(buildInviteLink(family?.invite_code), 'Invite link copied.', 'Invite link')
+  );
+
+  on($('copyInviteCode'), 'click', () =>
+    copyText(family?.invite_code, 'Invite code copied.', 'Invite code')
+  );
 
   on($('rotateInvite'), 'click', async () => {
-    if (!confirm('Generate a new invite code? The old code will stop working immediately.')) return;
+    if (!confirm('Generate a new invite code? The old invite link and code will stop working immediately.')) return;
     const newCode = await run(sb.rpc('rotate_invite_code', { f: family.id }));
     family.invite_code = newCode;
-    $('invite').textContent = `Invite code (share only with family): ${newCode}`;
-    say('New invite code generated.');
+    updateInviteDisplay();
+    say('New invite link generated.');
   });
 
   on($('leaveFamily'), 'click', async () => {
@@ -1174,6 +1232,20 @@ function bindEvents() {
     updateLikeButton(photo.id);
   });
 
+  $('lbWindow')?.addEventListener('click', () => {
+    const photo = galleryPhotos[activeLightboxIdx];
+    if (!photo) return;
+    const cached = fullUrlCache.get(photo.file_key);
+    if (cached) {
+      if (!openPhotoWindow(cached)) say('Allow popups for this site to open photos in a new window.', true);
+      return;
+    }
+    getFullSignedUrl(photo)
+      .then(url => {
+        if (!openPhotoWindow(url)) say('Allow popups for this site to open photos in a new window.', true);
+      })
+      .catch(err => say(err?.message || 'Could not open window.', true));
+  });
 
   on($('lbDownload'), 'click', async () => {
     const photo = galleryPhotos[activeLightboxIdx];
@@ -1261,6 +1333,7 @@ function init() {
   }
 
   sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+  captureInviteFromUrl();
   bindEvents();
 
   sb.auth.onAuthStateChange((event, session) => {
