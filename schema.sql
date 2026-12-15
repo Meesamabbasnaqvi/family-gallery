@@ -276,3 +276,5 @@ create policy add_comments on photo_comments for insert
 drop policy if exists remove_comments on photo_comments;
 create policy remove_comments on photo_comments for delete
   using (user_id = auth.uid() or owns_photo(photo_id));
+
+notify pgrst, 'reload schema';

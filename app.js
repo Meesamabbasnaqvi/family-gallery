@@ -1,16 +1,39 @@
 const $ = id => document.getElementById(id);
 const PAGE = 40;
-const MAX_BYTES = 5 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_VIDEO_BYTES = 25 * 1024 * 1024;
+const SIGNED_URL_TTL = 3600;
+const SIGNED_REFRESH_MS = 45 * 60 * 1000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const VIDEO_EXT = { 'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov' };
 
 let sb;
 let me = null;
+let myProfile = null;
+let families = [];
 let family = null;
 let names = {};
 let shown = 0;
 let startSeq = 0;
 let galleryReq = 0;
+let urlsIssuedAt = 0;
+let activeLightboxIdx = -1;
+let uploadCancelled = false;
+let editingProfile = false;
+let previewUrls = [];
+let pendingFiles = [];
+let camStream = null;
+let camFacing = 'environment';
+let camCapturedFile = null;
+let camPreviewUrl = null;
+
+const galleryPhotos = [];
 const renderedIds = new Set();
+const fullUrlCache = new Map();
+const reactionState = new Map();
+
+const storeGet = key => { try { return localStorage.getItem(key); } catch { return null; } };
+const storeSet = (key, val) => { try { val ? localStorage.setItem(key, val) : localStorage.removeItem(key); } catch { } };
 
 function say(text, isError = false) {
   const el = $('msg');
@@ -25,6 +48,13 @@ function uuid() {
   bytes[8] = (bytes[8] & 0x3f) | 0x80;
   const hex = [...bytes].map(b => b.toString(16).padStart(2, '0')).join('');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function authRedirectOptions() {
+  if (typeof location !== 'undefined' && location.protocol?.startsWith('http')) {
+    return { emailRedirectTo: location.origin + location.pathname };
+  }
+  return undefined;
 }
 
 // Supabase returns errors instead of throwing them, so turn them into exceptions
@@ -51,12 +81,22 @@ function on(el, event, fn) {
   });
 }
 
+function formatDate(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+}
+
 function resetGalleryState() {
   galleryReq++;
   shown = 0;
+  galleryPhotos.length = 0;
   renderedIds.clear();
+  fullUrlCache.clear();
+  reactionState.clear();
   $('gallery').replaceChildren();
   $('more').hidden = true;
+  $('photoCount').textContent = '';
 }
 
 function showEmptyStateIfNeeded() {
@@ -64,19 +104,216 @@ function showEmptyStateIfNeeded() {
   if (!gallery.querySelector('figure') && $('more').hidden) {
     const empty = Object.assign(document.createElement('p'), {
       className: 'empty',
-      textContent: 'No photos yet. Upload the first one above.'
+      textContent: $('albumFilter').value ? 'No photos in this album yet.' : 'No photos yet. Upload the first one above.'
     });
     gallery.replaceChildren(empty);
   }
 }
 
 function hideAllViews() {
-  $('auth').hidden = $('profile').hidden = $('setup').hidden = $('app').hidden = true;
+  $('auth').hidden = $('recovery').hidden = $('profile').hidden = $('setup').hidden = $('app').hidden = true;
+}
+
+function setMenuOpen(open) {
+  $('menuPanel').hidden = !open;
+  $('menuBtn').setAttribute('aria-expanded', String(Boolean(open)));
+}
+
+function closeLightbox() {
+  activeLightboxIdx = -1;
+  const dlg = $('lightbox');
+  $('lbStage').replaceChildren();
+  if (dlg.open && typeof dlg.close === 'function') dlg.close();
+  else dlg.open = false;
+}
+
+
+function stopCameraStream() {
+  if (camStream) {
+    for (const track of camStream.getTracks()) track.stop();
+    camStream = null;
+  }
+  $('camVideo').srcObject = null;
+}
+
+function clearCameraPreview() {
+  if (camPreviewUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    URL.revokeObjectURL(camPreviewUrl);
+  }
+  camPreviewUrl = null;
+  camCapturedFile = null;
+  $('camPreview').src = '';
+}
+
+function closeCamera() {
+  stopCameraStream();
+  clearCameraPreview();
+  const dlg = $('cameraDialog');
+  if (dlg.open && typeof dlg.close === 'function') dlg.close();
+  else dlg.open = false;
+}
+
+async function startCamera() {
+  if (typeof navigator === 'undefined' || typeof navigator.mediaDevices?.getUserMedia !== 'function') {
+    closeCamera();
+    $('cameraFile').click();
+    return;
+  }
+
+  stopCameraStream();
+  clearCameraPreview();
+  $('camVideo').hidden = false;
+  $('camPreview').hidden = true;
+  $('camSnap').hidden = false;
+  $('camAfterSnap').hidden = true;
+
+  const dlg = $('cameraDialog');
+  if (!dlg.open) {
+    if (typeof dlg.showModal === 'function') dlg.showModal();
+    else dlg.open = true;
+  }
+
+  try {
+    camStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: camFacing } },
+      audio: false
+    });
+    $('camVideo').srcObject = camStream;
+    await $('camVideo').play?.().catch(() => { });
+  } catch (err) {
+    closeCamera();
+    if (err?.name === 'NotAllowedError' || err?.name === 'SecurityError') {
+      say('Camera permission blocked. Allow camera access or use "Choose files".', true);
+    } else {
+      $('cameraFile').click();
+    }
+  }
+}
+
+async function snapCameraPhoto() {
+  const video = $('camVideo');
+  const w = video.videoWidth || 1280;
+  const h = video.videoHeight || 720;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas 2D context is unavailable.');
+  ctx.drawImage(video, 0, 0, w, h);
+
+  const blob = await toJpegBlob(canvas, 0.92);
+  const name = `camera-${Date.now()}.jpg`;
+  camCapturedFile = typeof File === 'function'
+    ? new File([blob], name, { type: 'image/jpeg', lastModified: Date.now() })
+    : Object.assign(blob, { name, lastModified: Date.now() });
+
+  stopCameraStream();
+  if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    camPreviewUrl = URL.createObjectURL(blob);
+    $('camPreview').src = camPreviewUrl;
+  }
+  $('camVideo').hidden = true;
+  $('camPreview').hidden = false;
+  $('camSnap').hidden = true;
+  $('camAfterSnap').hidden = false;
+}
+
+function syncPeopleCheckboxes(fieldset, selectedSet = null) {
+  fieldset.replaceChildren(fieldset.querySelector('legend'));
+  let otherCount = 0;
+  for (const [id, name] of Object.entries(names)) {
+    if (id === me.id) continue;
+    otherCount++;
+    const label = document.createElement('label');
+    const box = Object.assign(document.createElement('input'), {
+      type: 'checkbox',
+      value: id,
+      checked: selectedSet ? selectedSet.has(id) : false
+    });
+    label.append(box, ' ' + name);
+    fieldset.append(label);
+  }
+  return otherCount;
+}
+
+function renderMembersSection(members) {
+  const isAdmin = family.created_by === me.id;
+  $('rotateInvite').hidden = !isAdmin;
+  $('leaveFamily').hidden = isAdmin;
+
+  const list = $('memberList');
+  list.replaceChildren();
+  for (const m of members) {
+    const li = document.createElement('li');
+    const name = m.profiles?.name || 'Member';
+    const tags = [];
+    if (m.user_id === me.id) tags.push('you');
+    if (m.user_id === family.created_by) tags.push('creator');
+    li.append(tags.length ? `${name} (${tags.join(', ')})` : name);
+
+    if (isAdmin && m.user_id !== me.id) {
+      const btn = Object.assign(document.createElement('button'), {
+        type: 'button',
+        className: 'plain danger',
+        textContent: 'Remove'
+      });
+      on(btn, 'click', async () => {
+        if (!confirm(`Remove ${name} from ${family.name}? Their uploaded photos will also be removed.`)) return;
+        await run(sb.rpc('remove_member', { f: family.id, target_user: m.user_id }));
+        say(`${name} removed.`);
+        await enterFamily();
+      });
+      li.append(btn);
+    }
+    list.append(li);
+  }
+}
+
+async function refreshAlbums() {
+  const rows = await run(
+    sb.from('photos')
+      .select('album')
+      .eq('family_id', family.id)
+      .not('album', 'is', null)
+      .limit(200)
+  );
+  const albums = [...new Set(rows.map(r => r.album?.trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+
+  const current = $('albumFilter').value;
+  $('albumFilter').replaceChildren(new Option('All photos', ''));
+  $('albumList').replaceChildren();
+  for (const a of albums) {
+    $('albumFilter').append(new Option(a, a));
+    $('albumList').append(Object.assign(document.createElement('option'), { value: a }));
+  }
+  $('albumFilter').value = albums.includes(current) ? current : '';
+}
+
+async function enterFamily() {
+  storeSet('fg_family_id', family.id);
+  $('familyTitle').textContent = family.name;
+  $('familyBadge').textContent = family.name;
+  $('menuFamilySection').hidden = false;
+  $('invite').textContent = `Invite code (share only with family): ${family.invite_code}`;
+
+  const members = await run(sb.from('members').select('user_id, profiles(name)').eq('family_id', family.id));
+  names = Object.fromEntries(members.map(m => [m.user_id, m.profiles?.name || 'Member']));
+  renderMembersSection(members);
+
+  const otherCount = syncPeopleCheckboxes($('people'));
+  const selectedOpt = $('visibility').querySelector('option[value="selected"]');
+  if (selectedOpt) selectedOpt.disabled = otherCount === 0;
+  if (otherCount === 0 && $('visibility').value === 'selected') $('visibility').value = 'family';
+  $('people').hidden = $('visibility').value !== 'selected' || otherCount === 0;
+
+  await refreshAlbums();
+  await loadGallery(true);
 }
 
 async function start(sessionOverride) {
   const seq = ++startSeq;
   hideAllViews();
+  closeLightbox();
 
   const session = sessionOverride !== undefined
     ? sessionOverride
@@ -84,9 +321,18 @@ async function start(sessionOverride) {
   if (seq !== startSeq) return;
 
   me = session?.user || null;
+  closeCamera();
+  setMenuOpen(false);
+  $('menuBtn').hidden = !me;
+  $('menuFamilySection').hidden = true;
+  $('familyBadge').textContent = '';
   $('logout').hidden = !me;
+  $('editProfileBtn').hidden = true;
+  $('switchFamilyBtn').hidden = true;
 
   if (!me) {
+    myProfile = null;
+    families = [];
     family = null;
     names = {};
     resetGalleryState();
@@ -98,56 +344,41 @@ async function start(sessionOverride) {
     return;
   }
 
-  const profile = await run(sb.from('profiles').select('name').eq('id', me.id).maybeSingle());
+  myProfile = await run(sb.from('profiles').select('name').eq('id', me.id).maybeSingle());
   if (seq !== startSeq) return;
 
-  if (!profile) {
-    family = null;
-    names = {};
-    resetGalleryState();
-    $('displayName').value = me.email?.split('@')[0] || '';
+  if (!myProfile || editingProfile) {
+    $('displayName').value = myProfile?.name || me.email?.split('@')[0] || '';
+    $('cancelProfile').hidden = !myProfile;
     $('profile').hidden = false;
     return;
   }
 
-  const families = await run(sb.from('families').select('id, name, invite_code').limit(1));
+  $('editProfileBtn').textContent = myProfile.name;
+  $('editProfileBtn').hidden = false;
+
+  families = await run(sb.from('families').select('id, name, invite_code, created_by').order('name'));
   if (seq !== startSeq) return;
 
-  family = families[0] || null;
-  if (!family) {
+  if (!families.length) {
+    family = null;
     names = {};
     resetGalleryState();
+    $('cancelSetup').hidden = true;
     $('setup').hidden = false;
     return;
   }
 
+  $('switchFamilyBtn').hidden = false;
+  const savedId = storeGet('fg_family_id');
+  family = families.find(f => f.id === savedId) || families[0];
+
+  $('familySelect').replaceChildren(...families.map(f => new Option(f.name, f.id)));
+  $('familySelect').value = family.id;
+  $('familySelect').hidden = families.length <= 1;
   $('app').hidden = false;
-  $('invite').textContent = `${family.name} — signed in as ${profile.name}. Invite code (share only with family): ${family.invite_code}`;
 
-  const members = await run(sb.from('members').select('user_id, profiles(name)').eq('family_id', family.id));
-  if (seq !== startSeq) return;
-
-  names = Object.fromEntries(members.map(m => [m.user_id, m.profiles?.name || 'Member']));
-
-  $('people').replaceChildren($('people').querySelector('legend'));
-  let otherCount = 0;
-  for (const [id, name] of Object.entries(names)) {
-    if (id === me.id) continue;
-    otherCount++;
-    const label = document.createElement('label');
-    const box = Object.assign(document.createElement('input'), { type: 'checkbox', value: id });
-    label.append(box, ' ' + name);
-    $('people').append(label);
-  }
-
-  const selectedOpt = $('visibility').querySelector('option[value="selected"]');
-  if (selectedOpt) selectedOpt.disabled = otherCount === 0;
-  if (otherCount === 0 && $('visibility').value === 'selected') {
-    $('visibility').value = 'family';
-  }
-  $('people').hidden = $('visibility').value !== 'selected' || otherCount === 0;
-
-  await loadGallery(true);
+  await enterFamily();
 }
 
 function makeUnavailableBox(text) {
@@ -157,75 +388,101 @@ function makeUnavailableBox(text) {
   });
 }
 
-function buildPhotoFigure(photo, signedUrl) {
-  const figure = document.createElement('figure');
-
-  if (signedUrl) {
-    const link = Object.assign(document.createElement('a'), {
-      href: signedUrl,
-      target: '_blank',
-      rel: 'noopener noreferrer'
-    });
-    const img = Object.assign(document.createElement('img'), {
-      src: signedUrl,
-      loading: 'lazy',
-      alt: 'Family photo'
-    });
-    img.addEventListener('error', () => {
-      link.replaceWith(makeUnavailableBox('Photo link expired or unavailable'));
-    }, { once: true });
-    link.append(img);
-    figure.append(link);
-  } else {
-    figure.append(makeUnavailableBox('Photo unavailable'));
-  }
-
-  const caption = document.createElement('figcaption');
+function updateTileCaption(figure, photo) {
+  const cap = figure.querySelector('figcaption');
+  cap.replaceChildren();
+  const top = document.createElement('div');
+  top.className = 'cap-top';
   const mine = photo.owner_id === me.id;
   const who = { private: 'Only me', family: 'Family', selected: 'Selected' }[photo.visibility] || 'Shared';
-  caption.append(mine ? who : 'From ' + (names[photo.owner_id] || 'family'));
+  const left = document.createElement('span');
+  left.textContent = mine ? who : 'From ' + (names[photo.owner_id] || 'family');
 
-  if (mine) {
-    const del = Object.assign(document.createElement('button'), {
+  const react = reactionState.get(photo.id);
+  const right = document.createElement('span');
+  right.textContent = react?.count ? `♥ ${react.count}` : '';
+  top.append(left, right);
+  cap.append(top);
+
+  const subText = [photo.album, photo.caption].filter(Boolean).join(' · ');
+  if (subText) {
+    const sub = Object.assign(document.createElement('div'), { className: 'cap-sub', textContent: subText });
+    cap.append(sub);
+  }
+}
+
+function buildPhotoFigure(photo, thumbUrl) {
+  const figure = document.createElement('figure');
+  figure.dataset.id = photo.id;
+
+  if (thumbUrl) {
+    const btn = Object.assign(document.createElement('button'), {
       type: 'button',
-      textContent: 'Delete',
-      className: 'plain'
+      className: 'thumb-btn',
+      ariaLabel: photo.caption || 'Open photo'
     });
-    on(del, 'click', async () => {
-      if (!confirm('Delete this photo for everyone?')) return;
-      // Remove database record first so a failed delete never leaves a broken tile
-      await run(sb.from('photos').delete().eq('id', photo.id));
-      const { error: storageErr } = await sb.storage.from('photos').remove([photo.file_key]);
-      figure.remove();
-      renderedIds.delete(photo.id);
-      shown = Math.max(0, shown - 1);
-      showEmptyStateIfNeeded();
-      if (storageErr) say('Photo removed from gallery, but storage cleanup failed: ' + storageErr.message, true);
+    const img = Object.assign(document.createElement('img'), {
+      src: thumbUrl,
+      loading: 'lazy',
+      alt: photo.caption || 'Family photo'
     });
-    caption.append(del);
+    img.addEventListener('error', () => {
+      img.replaceWith(makeUnavailableBox(photo.media_type === 'video' ? 'Video preview unavailable' : 'Photo unavailable'));
+    }, { once: true });
+    btn.append(img);
+    if (photo.media_type === 'video') {
+      btn.append(Object.assign(document.createElement('span'), { className: 'badge', textContent: 'Video' }));
+    }
+    btn.addEventListener('click', () => openLightbox(photo.id));
+    figure.append(btn);
+  } else {
+    const box = makeUnavailableBox(photo.media_type === 'video' ? 'Video' : 'Photo unavailable');
+    box.style.cursor = 'pointer';
+    box.addEventListener('click', () => openLightbox(photo.id));
+    figure.append(box);
   }
 
-  figure.append(caption);
+  figure.append(document.createElement('figcaption'));
+  updateTileCaption(figure, photo);
   return figure;
 }
 
-async function loadGallery(reset) {
-  const req = ++galleryReq;
-  if (reset) {
-    shown = 0;
-    renderedIds.clear();
-    $('gallery').replaceChildren();
-    $('more').hidden = true;
-  }
+async function signKeys(keys) {
+  if (!keys.length) return [];
+  const data = await run(sb.storage.from('photos').createSignedUrls(keys, SIGNED_URL_TTL));
+  urlsIssuedAt = Date.now();
+  return data;
+}
 
-  const photos = await run(
-    sb.from('photos')
-      .select('id, owner_id, file_key, visibility')
-      .eq('family_id', family.id)
-      .order('created_at', { ascending: false })
-      .order('id', { ascending: false })
-      .range(shown, shown + PAGE - 1)
-  );
+async function refreshVisibleUrls() {
+  if (!galleryPhotos.length) return;
+  const keys = galleryPhotos.map(p => p.thumb_key || p.file_key);
+  const links = await signKeys(keys);
+  fullUrlCache.clear();
+  galleryPhotos.forEach((photo, i) => {
+    const url = links?.[i]?.signedUrl;
+    if (!url) return;
+    if (!photo.thumb_key) fullUrlCache.set(photo.file_key, url);
+    const img = $('gallery').querySelector(`figure[data-id="${photo.id}"] img`);
+    if (img) img.src = url;
+  });
+}
+
+async function loadGallery(reset) {
+  if (reset) resetGalleryState();
+  const req = ++galleryReq;
+
+  let query = sb.from('photos')
+    .select('id, owner_id, file_key, thumb_key, media_type, caption, album, taken_at, created_at, visibility')
+    .eq('family_id', family.id)
+    .order('created_at', { ascending: false })
+    .order('id', { ascending: false })
+    .range(shown, shown + PAGE - 1);
+
+  const albumFilter = $('albumFilter').value;
+  if (albumFilter) query = query.eq('album', albumFilter);
+
+  const photos = await run(query);
   if (req !== galleryReq) return;
 
   $('more').hidden = photos.length < PAGE;
@@ -239,18 +496,217 @@ async function loadGallery(reset) {
   const fresh = photos.filter(p => !renderedIds.has(p.id));
   if (!fresh.length) return;
 
-  // Temporary private links, valid for one hour
-  const links = await run(sb.storage.from('photos').createSignedUrls(fresh.map(p => p.file_key), 3600));
+  const [links, reactions] = await Promise.all([
+    signKeys(fresh.map(p => p.thumb_key || p.file_key)),
+    run(sb.from('photo_reactions').select('photo_id, user_id').in('photo_id', fresh.map(p => p.id)))
+  ]);
   if (req !== galleryReq) return;
+
+  for (const p of fresh) reactionState.set(p.id, { count: 0, mine: false });
+  for (const r of reactions) {
+    const entry = reactionState.get(r.photo_id);
+    if (!entry) continue;
+    entry.count++;
+    if (r.user_id === me.id) entry.mine = true;
+  }
 
   const emptyEl = $('gallery').querySelector('.empty');
   if (emptyEl) emptyEl.remove();
 
   fresh.forEach((photo, i) => {
     renderedIds.add(photo.id);
+    galleryPhotos.push(photo);
     const signedUrl = links?.[i]?.signedUrl || null;
+    if (signedUrl && !photo.thumb_key) fullUrlCache.set(photo.file_key, signedUrl);
     $('gallery').append(buildPhotoFigure(photo, signedUrl));
   });
+
+  $('photoCount').textContent = `${galleryPhotos.length} shown`;
+}
+
+async function getFullSignedUrl(photo) {
+  if (fullUrlCache.has(photo.file_key) && Date.now() - urlsIssuedAt < SIGNED_REFRESH_MS) {
+    return fullUrlCache.get(photo.file_key);
+  }
+  const { signedUrl } = await run(sb.storage.from('photos').createSignedUrl(photo.file_key, SIGNED_URL_TTL));
+  if (signedUrl) fullUrlCache.set(photo.file_key, signedUrl);
+  return signedUrl;
+}
+
+function updateLikeButton(photoId) {
+  const entry = reactionState.get(photoId) || { count: 0, mine: false };
+  $('lbLike').textContent = `${entry.mine ? '♥' : '♡'} ${entry.count || ''}`.trim();
+  const figure = $('gallery').querySelector(`figure[data-id="${photoId}"]`);
+  const photo = galleryPhotos.find(p => p.id === photoId);
+  if (figure && photo) updateTileCaption(figure, photo);
+}
+
+async function loadComments(photo) {
+  const comments = await run(
+    sb.from('photo_comments')
+      .select('id, user_id, body, created_at')
+      .eq('photo_id', photo.id)
+      .order('created_at', { ascending: true })
+  );
+  const list = $('lbComments');
+  list.replaceChildren();
+  for (const c of comments) {
+    const li = document.createElement('li');
+    const text = document.createElement('span');
+    text.textContent = `${names[c.user_id] || 'Family'}: ${c.body}`;
+    li.append(text);
+    if (c.user_id === me.id || photo.owner_id === me.id) {
+      const del = Object.assign(document.createElement('button'), { type: 'button', className: 'plain danger', textContent: '×' });
+      on(del, 'click', async () => {
+        await run(sb.from('photo_comments').delete().eq('id', c.id));
+        li.remove();
+      });
+      li.append(del);
+    }
+    list.append(li);
+  }
+}
+
+async function openLightbox(photoId) {
+  const idx = galleryPhotos.findIndex(p => p.id === photoId);
+  if (idx === -1) return;
+  activeLightboxIdx = idx;
+  const photo = galleryPhotos[idx];
+
+  const dlg = $('lightbox');
+  if (!dlg.open) {
+    if (typeof dlg.showModal === 'function') dlg.showModal();
+    else dlg.open = true;
+  }
+
+  $('lbTitle').textContent = `${idx + 1} of ${galleryPhotos.length}`;
+  $('lbPrev').disabled = idx <= 0;
+  $('lbNext').disabled = idx >= galleryPhotos.length - 1;
+
+  const ownerName = photo.owner_id === me.id ? 'You' : (names[photo.owner_id] || 'Family');
+  const dateText = formatDate(photo.taken_at || photo.created_at);
+  const visLabel = { private: 'Only me', family: 'Whole family', selected: 'Selected' }[photo.visibility] || '';
+  $('lbMeta').textContent = [ownerName, dateText, photo.album, visLabel].filter(Boolean).join(' · ');
+  $('lbCaption').textContent = photo.caption || '';
+  $('lbCaption').hidden = !photo.caption;
+  updateLikeButton(photo.id);
+
+  $('lbStage').replaceChildren(makeUnavailableBox('Loading...'));
+  $('lbComments').replaceChildren();
+
+  const mine = photo.owner_id === me.id;
+  $('lbEdit').hidden = !mine;
+  $('lbEdit').open = false;
+  if (mine) {
+    $('lbAlbumInput').value = photo.album || '';
+    $('lbCaptionInput').value = photo.caption || '';
+    $('lbVisibility').value = photo.visibility;
+    const selectedSet = new Set();
+    if (photo.visibility === 'selected') {
+      const shares = await run(sb.from('photo_shares').select('user_id').eq('photo_id', photo.id));
+      shares.forEach(s => selectedSet.add(s.user_id));
+    }
+    const otherCount = syncPeopleCheckboxes($('lbPeople'), selectedSet);
+    const selOpt = $('lbVisibility').querySelector('option[value="selected"]');
+    if (selOpt) selOpt.disabled = otherCount === 0;
+    $('lbPeople').hidden = photo.visibility !== 'selected' || otherCount === 0;
+  }
+
+  try {
+    const [fullUrl] = await Promise.all([getFullSignedUrl(photo), loadComments(photo)]);
+    if (activeLightboxIdx !== idx) return;
+
+    if (!fullUrl) {
+      $('lbStage').replaceChildren(makeUnavailableBox('Media unavailable'));
+      return;
+    }
+
+    if (photo.media_type === 'video') {
+      const video = Object.assign(document.createElement('video'), {
+        src: fullUrl,
+        controls: true,
+        playsInline: true
+      });
+      $('lbStage').replaceChildren(video);
+    } else {
+      const img = Object.assign(document.createElement('img'), {
+        src: fullUrl,
+        alt: photo.caption || 'Family photo',
+        title: 'Click to open in new window'
+      });
+      img.addEventListener('click', () => {
+        if (!openPhotoWindow(fullUrl)) say('Allow popups for this site to open photos in a new window.', true);
+      });
+      $('lbStage').replaceChildren(img);
+    }
+  } catch (err) {
+    say(err?.message || 'Could not load photo details.', true);
+  }
+}
+
+// Extract EXIF DateTimeOriginal (0x9003) / DateTime (0x0132) before canvas strips metadata
+async function extractTakenAt(file) {
+  try {
+    if (file.type && file.type !== 'image/jpeg' && !/\.jpe?g$/i.test(file.name)) {
+      return file.lastModified ? new Date(file.lastModified).toISOString() : null;
+    }
+    const buf = await file.slice(0, 131072).arrayBuffer();
+    const view = new DataView(buf);
+    if (view.byteLength < 12 || view.getUint16(0) !== 0xFFD8) {
+      return file.lastModified ? new Date(file.lastModified).toISOString() : null;
+    }
+    let offset = 2;
+    while (offset + 4 < view.byteLength) {
+      const marker = view.getUint16(offset);
+      offset += 2;
+      if (marker === 0xFFE1) {
+        const segLen = view.getUint16(offset);
+        if (offset + 8 < view.byteLength && view.getUint32(offset + 2) === 0x45786966 && view.getUint16(offset + 6) === 0) {
+          const tiff = offset + 8;
+          const le = view.getUint16(tiff) === 0x4949;
+          const u16 = p => view.getUint16(p, le);
+          const u32 = p => view.getUint32(p, le);
+          const readAscii = (p, len) => {
+            let s = '';
+            for (let i = 0; i < len - 1 && p + i < view.byteLength; i++) s += String.fromCharCode(view.getUint8(p + i));
+            return s;
+          };
+          const readIfd = dirOff => {
+            if (!dirOff || tiff + dirOff + 2 > view.byteLength) return {};
+            const pos = tiff + dirOff;
+            const count = u16(pos);
+            const found = {};
+            for (let i = 0; i < count; i++) {
+              const e = pos + 2 + i * 12;
+              if (e + 12 > view.byteLength) break;
+              const tag = u16(e);
+              const cnt = u32(e + 4);
+              if (tag === 0x8769) found.exifPtr = u32(e + 8);
+              if ((tag === 0x9003 || tag === 0x0132) && cnt >= 19) {
+                const valOff = cnt <= 4 ? e + 8 : tiff + u32(e + 8);
+                found[tag] = readAscii(valOff, 20);
+              }
+            }
+            return found;
+          };
+          const ifd0 = readIfd(u32(tiff + 4));
+          const exif = ifd0.exifPtr ? readIfd(ifd0.exifPtr) : {};
+          const raw = exif[0x9003] || ifd0[0x0132];
+          if (raw && /^\d{4}:\d{2}:\d{2} \d{2}:\d{2}:\d{2}/.test(raw)) {
+            const iso = raw.slice(0, 10).replace(/:/g, '-') + 'T' + raw.slice(11, 19);
+            const dt = new Date(iso);
+            if (!Number.isNaN(dt.getTime())) return dt.toISOString();
+          }
+        }
+        offset += segLen;
+      } else if ((marker & 0xFF00) !== 0xFF00 || marker === 0xFFDA) {
+        break;
+      } else {
+        offset += view.getUint16(offset);
+      }
+    }
+  } catch { }
+  return file.lastModified ? new Date(file.lastModified).toISOString() : null;
 }
 
 function toJpegBlob(canvas, quality) {
@@ -263,36 +719,207 @@ function toJpegBlob(canvas, quality) {
   });
 }
 
-// Shrink to 2000px and re-save as JPEG. This also removes GPS location data.
-async function shrink(file) {
-  const image = await createImageBitmap(file, { imageOrientation: 'from-image' })
-    .catch(() => { throw new Error(`This browser cannot read ${file.name}. Try a JPG or PNG.`); });
-  try {
-    const maxDim = Math.max(image.width, image.height);
-    if (!maxDim) throw new Error(`${file.name} has invalid image dimensions.`);
-    const scale = Math.min(1, 2000 / maxDim);
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(image.width * scale));
-    canvas.height = Math.max(1, Math.round(image.height * scale));
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Canvas 2D context is unavailable.');
-    ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+async function renderScaledJpeg(source, srcW, srcH, maxSide, qualities, maxBytes) {
+  const scale = Math.min(1, maxSide / Math.max(srcW, srcH));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(srcW * scale));
+  canvas.height = Math.max(1, Math.round(srcH * scale));
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas 2D context is unavailable.');
+  ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
 
-    for (const quality of [0.82, 0.7, 0.55]) {
-      const blob = await toJpegBlob(canvas, quality);
-      if (blob.size <= MAX_BYTES) return blob;
-    }
-    throw new Error(`${file.name} is still over 5 MB after compression.`);
+  for (const q of qualities) {
+    const blob = await toJpegBlob(canvas, q);
+    if (!maxBytes || blob.size <= maxBytes) return blob;
+  }
+  throw new Error('Image is still over 5 MB after compression.');
+}
+
+async function captureVideoThumb(file) {
+  if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return null;
+  const url = URL.createObjectURL(file);
+  const video = document.createElement('video');
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = 'metadata';
+  video.src = url;
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('timeout')), 4000);
+      video.onloadeddata = () => { clearTimeout(timer); resolve(); };
+      video.onerror = () => { clearTimeout(timer); reject(new Error('decode')); };
+    });
+    if (!video.videoWidth || !video.videoHeight) return null;
+    return await renderScaledJpeg(video, video.videoWidth, video.videoHeight, 400, [0.75], MAX_IMAGE_BYTES);
+  } catch {
+    return null;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function prepareMedia(file) {
+  const takenAt = await extractTakenAt(file);
+  const lower = file.name.toLowerCase();
+  const isVideo = Boolean(VIDEO_EXT[file.type]) || /\.(mp4|webm|mov)$/.test(lower);
+
+  if (isVideo) {
+    if (file.size > MAX_VIDEO_BYTES) throw new Error(`${file.name} exceeds the 25 MB video limit.`);
+    const contentType = VIDEO_EXT[file.type] ? file.type : (lower.endsWith('.webm') ? 'video/webm' : lower.endsWith('.mov') ? 'video/quicktime' : 'video/mp4');
+    const ext = VIDEO_EXT[contentType] || 'mp4';
+    const thumbBlob = await captureVideoThumb(file);
+    return { mediaType: 'video', mainBlob: file, contentType, ext, thumbBlob, takenAt };
+  }
+
+  const image = await createImageBitmap(file, { imageOrientation: 'from-image' })
+    .catch(() => { throw new Error(`This browser cannot read ${file.name}. Try a JPG, PNG, or MP4.`); });
+  try {
+    if (!image.width || !image.height) throw new Error(`${file.name} has invalid dimensions.`);
+    const mainBlob = await renderScaledJpeg(image, image.width, image.height, 2000, [0.82, 0.7, 0.55], MAX_IMAGE_BYTES);
+    const thumbBlob = await renderScaledJpeg(image, image.width, image.height, 400, [0.75], MAX_IMAGE_BYTES);
+    return { mediaType: 'image', mainBlob, contentType: 'image/jpeg', ext: 'jpg', thumbBlob, takenAt };
   } finally {
     image.close();
   }
 }
 
-function authRedirectOptions() {
-  if (typeof location !== 'undefined' && location.protocol?.startsWith('http')) {
-    return { emailRedirectTo: location.origin + location.pathname };
+function clearPreviews() {
+  for (const url of previewUrls) URL.revokeObjectURL(url);
+  previewUrls = [];
+  pendingFiles = [];
+  $('files').value = '';
+  $('cameraFile').value = '';
+  $('uploadPreview').replaceChildren();
+  $('uploadPreview').hidden = true;
+  $('clearFilesBtn').hidden = true;
+}
+
+function addPendingFiles(newFiles) {
+  if (!newFiles.length) return;
+  pendingFiles = [...pendingFiles, ...newFiles];
+  renderPreviews(pendingFiles);
+}
+
+function renderPreviews(files) {
+  for (const url of previewUrls) URL.revokeObjectURL(url);
+  previewUrls = [];
+  $('uploadPreview').replaceChildren();
+  $('uploadPreview').hidden = !files.length;
+  $('clearFilesBtn').hidden = !files.length;
+  if (!files.length) return;
+  files.slice(0, 12).forEach(file => {
+    const item = document.createElement('div');
+    item.className = 'preview-item';
+    const isVid = Boolean(VIDEO_EXT[file.type]) || /\.(mp4|webm|mov)$/i.test(file.name);
+    if (!isVid && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      const url = URL.createObjectURL(file);
+      previewUrls.push(url);
+      item.append(Object.assign(document.createElement('img'), { src: url, alt: file.name }));
+    } else {
+      item.append(Object.assign(document.createElement('div'), { className: 'vid-chip', textContent: isVid ? 'Video' : 'File' }));
+    }
+    item.append(Object.assign(document.createElement('span'), { textContent: file.name }));
+    $('uploadPreview').append(item);
+  });
+  if (files.length > 12) {
+    $('uploadPreview').append(Object.assign(document.createElement('div'), {
+      className: 'preview-item',
+      textContent: `+${files.length - 12} more`
+    }));
   }
-  return undefined;
+}
+
+async function uploadFiles(files) {
+  const visibility = $('visibility').value;
+  const chosen = [...$('people').querySelectorAll('input:checked')].map(box => box.value);
+  if (visibility === 'selected' && !chosen.length) throw new Error('Choose at least one person.');
+  if (!files.length) throw new Error('Choose or take at least one photo or video.');
+
+  const album = $('album').value.trim() || null;
+  const caption = $('caption').value.trim() || null;
+  uploadCancelled = false;
+  $('cancelUpload').hidden = false;
+  $('cancelUpload').disabled = false;
+
+  let uploadedAny = false;
+  let completed = 0;
+  let nextIdx = 0;
+
+  async function uploadOne(file) {
+    if (uploadCancelled) return;
+    const prepared = await prepareMedia(file);
+    if (uploadCancelled) return;
+
+    const id = uuid();
+    const file_key = `${me.id}/${id}.${prepared.ext}`;
+    const thumb_key = prepared.thumbBlob ? `${me.id}/thumbs/${id}.jpg` : null;
+
+    await run(sb.storage.from('photos').upload(file_key, prepared.mainBlob, { contentType: prepared.contentType }));
+    if (thumb_key) {
+      try {
+        await run(sb.storage.from('photos').upload(thumb_key, prepared.thumbBlob, { contentType: 'image/jpeg' }));
+      } catch (err) {
+        await Promise.resolve(sb.storage.from('photos').remove([file_key])).catch(() => { });
+        throw err;
+      }
+    }
+
+    const cleanupStorage = () => Promise.resolve(
+      sb.storage.from('photos').remove([file_key, thumb_key].filter(Boolean))
+    ).catch(() => { });
+
+    try {
+      await run(sb.from('photos').insert({
+        id,
+        family_id: family.id,
+        file_key,
+        thumb_key,
+        media_type: prepared.mediaType,
+        caption,
+        album,
+        taken_at: prepared.takenAt,
+        visibility
+      }));
+    } catch (err) {
+      await cleanupStorage();
+      throw err;
+    }
+
+    if (visibility === 'selected') {
+      try {
+        await run(sb.from('photo_shares').insert(chosen.map(user_id => ({ photo_id: id, user_id }))));
+      } catch (err) {
+        await Promise.resolve(sb.from('photos').delete().eq('id', id)).catch(() => { });
+        await cleanupStorage();
+        throw err;
+      }
+    }
+    uploadedAny = true;
+    completed++;
+    say(`Uploaded ${completed} of ${files.length}...`);
+  }
+
+  try {
+    say(`Uploading 0 of ${files.length}...`);
+    const workers = Array.from({ length: Math.min(2, files.length) }, async () => {
+      while (nextIdx < files.length && !uploadCancelled) {
+        const idx = nextIdx++;
+        await uploadOne(files[idx]);
+      }
+    });
+    await Promise.all(workers);
+
+    $('upload').reset();
+    $('people').hidden = true;
+    clearPreviews();
+    say(uploadCancelled ? `Cancelled after uploading ${completed} item(s).` : 'Uploaded.');
+  } finally {
+    $('cancelUpload').hidden = true;
+    if (uploadedAny) {
+      await refreshAlbums().catch(() => { });
+      await loadGallery(true).catch(err => say(err?.message || 'Uploaded, but failed to refresh gallery.', true));
+    }
+  }
 }
 
 function bindEvents() {
@@ -325,6 +952,24 @@ function bindEvents() {
     await start();
   });
 
+  on($('forgot'), 'click', async () => {
+    const email = $('email').value.trim();
+    if (!email) throw new Error('Enter your email above first.');
+    const redirectTo = typeof location !== 'undefined' && location.protocol?.startsWith('http')
+      ? location.origin + location.pathname : undefined;
+    await run(sb.auth.resetPasswordForEmail(email, redirectTo ? { redirectTo } : undefined));
+    say('Password reset email sent. Check your inbox and spam folder.');
+  });
+
+  on($('recovery'), 'submit', async () => {
+    const password = $('newPassword').value;
+    if (password.length < 8) throw new Error('Password must be at least 8 characters.');
+    await run(sb.auth.updateUser({ password }));
+    $('recovery').reset();
+    say('Password updated.');
+    await start();
+  });
+
   on($('resend'), 'click', async () => {
     const email = $('email').value.trim();
     if (!email) throw new Error('Enter your email above first.');
@@ -333,27 +978,92 @@ function bindEvents() {
     say('Confirmation email resent. Check your inbox and spam folder.');
   });
 
+  $('menuBtn').addEventListener('click', e => {
+    e.stopPropagation();
+    setMenuOpen($('menuPanel').hidden);
+  });
+
+  document.addEventListener('click', e => {
+    if (!$('menuPanel').hidden && !e.target.closest?.('.menu-wrap')) setMenuOpen(false);
+  });
+
+  on($('editProfileBtn'), 'click', () => {
+    setMenuOpen(false);
+    editingProfile = true;
+    start().catch(err => say(err?.message || 'Failed to open profile.', true));
+  });
+
+  on($('cancelProfile'), 'click', () => {
+    editingProfile = false;
+    start().catch(err => say(err?.message || 'Failed to return.', true));
+  });
+
   on($('profile'), 'submit', async () => {
     const name = $('displayName').value.trim();
     if (!name) throw new Error('Enter your name.');
     await run(sb.from('profiles').upsert({ id: me.id, name }));
+    editingProfile = false;
     $('profile').reset();
     await start();
   });
 
-  on($('logout'), 'click', async () => {
-    try {
-      await run(sb.auth.signOut());
-    } catch {
-      await sb.auth.signOut({ scope: 'local' });
+  on($('switchFamilyBtn'), 'click', () => {
+    setMenuOpen(false);
+    hideAllViews();
+    $('cancelSetup').hidden = !families.length;
+    $('setup').hidden = false;
+  });
+
+  on($('cancelSetup'), 'click', () => {
+    hideAllViews();
+    $('app').hidden = false;
+  });
+
+  $('familySelect').addEventListener('change', async e => {
+    const next = families.find(f => f.id === e.target.value);
+    if (!next) return;
+    family = next;
+    say('');
+    try { await enterFamily(); } catch (err) { say(err?.message || 'Failed to switch family.', true); }
+  });
+
+  on($('copyInvite'), 'click', async () => {
+    if (!family?.invite_code) return;
+    if (navigator?.clipboard?.writeText) {
+      await navigator.clipboard.writeText(family.invite_code);
+      say('Invite code copied.');
+    } else {
+      say(`Invite code: ${family.invite_code}`);
     }
+  });
+
+  on($('rotateInvite'), 'click', async () => {
+    if (!confirm('Generate a new invite code? The old code will stop working immediately.')) return;
+    const newCode = await run(sb.rpc('rotate_invite_code', { f: family.id }));
+    family.invite_code = newCode;
+    $('invite').textContent = `Invite code (share only with family): ${newCode}`;
+    say('New invite code generated.');
+  });
+
+  on($('leaveFamily'), 'click', async () => {
+    if (!confirm(`Leave ${family.name}? Your photos in this family will be removed.`)) return;
+    await run(sb.rpc('leave_family', { f: family.id }));
+    storeSet('fg_family_id', null);
+    say(`Left ${family.name}.`);
+    await start();
+  });
+
+  on($('logout'), 'click', async () => {
+    editingProfile = false;
+    try { await run(sb.auth.signOut()); } catch { await sb.auth.signOut({ scope: 'local' }); }
     await start(null);
   });
 
   on($('join'), 'submit', async () => {
     const code = $('code').value.trim();
     if (!UUID_RE.test(code)) throw new Error('Invite code must be a valid UUID.');
-    await run(sb.rpc('join_family', { code }));
+    const joinedId = await run(sb.rpc('join_family', { code }));
+    if (joinedId) storeSet('fg_family_id', joinedId);
     $('join').reset();
     await start();
   });
@@ -361,60 +1071,185 @@ function bindEvents() {
   on($('create'), 'submit', async () => {
     const family_name = $('familyName').value.trim();
     if (!family_name) throw new Error('Enter a family name.');
-    await run(sb.rpc('create_family', { family_name }));
+    const createdId = await run(sb.rpc('create_family', { family_name }));
+    if (createdId) storeSet('fg_family_id', createdId);
     $('create').reset();
     await start();
   });
 
   on($('more'), 'click', () => loadGallery(false));
+  $('albumFilter').addEventListener('change', () => {
+    loadGallery(true).catch(err => say(err?.message || 'Failed to filter gallery.', true));
+  });
 
   $('visibility').addEventListener('change', e => {
     $('people').hidden = e.target.value !== 'selected';
   });
 
-  on($('upload'), 'submit', async () => {
+  $('lbVisibility').addEventListener('change', e => {
+    $('lbPeople').hidden = e.target.value !== 'selected';
+  });
+
+  $('chooseFilesBtn').addEventListener('click', () => $('files').click());
+  $('takePhotoBtn').addEventListener('click', () => startCamera().catch(err => say(err?.message || 'Could not open camera.', true)));
+  $('clearFilesBtn').addEventListener('click', () => clearPreviews());
+  $('files').addEventListener('change', e => {
+    addPendingFiles([...e.target.files]);
+    e.target.value = '';
+  });
+  $('cameraFile').addEventListener('change', e => {
+    addPendingFiles([...e.target.files]);
+    e.target.value = '';
+  });
+
+  $('camClose').addEventListener('click', closeCamera);
+  $('cameraDialog').addEventListener('click', e => { if (e.target === $('cameraDialog')) closeCamera(); });
+  on($('camFlip'), 'click', async () => {
+    camFacing = camFacing === 'environment' ? 'user' : 'environment';
+    await startCamera();
+  });
+  on($('camSnap'), 'click', () => snapCameraPhoto());
+  on($('camRetake'), 'click', () => startCamera());
+  $('camQueue').addEventListener('click', () => {
+    if (camCapturedFile) addPendingFiles([camCapturedFile]);
+    closeCamera();
+  });
+  on($('camSend'), 'click', async () => {
+    if (!camCapturedFile) return;
     const visibility = $('visibility').value;
     const chosen = [...$('people').querySelectorAll('input:checked')].map(box => box.value);
+    if (visibility === 'selected' && !chosen.length) {
+      closeCamera();
+      throw new Error('Choose at least one person.');
+    }
+    const file = camCapturedFile;
+    closeCamera();
+    const btn = $('uploadBtn');
+    btn.disabled = true;
+    try {
+      await uploadFiles([file]);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('cancelUpload').addEventListener('click', () => {
+    uploadCancelled = true;
+    say('Cancelling remaining uploads...');
+  });
+
+  on($('upload'), 'submit', async () => {
+    const files = pendingFiles.length ? pendingFiles : [...$('files').files];
+    await uploadFiles(files);
+  });
+
+  $('lbClose').addEventListener('click', closeLightbox);
+  $('lbPrev').addEventListener('click', () => { if (activeLightboxIdx > 0) openLightbox(galleryPhotos[activeLightboxIdx - 1].id); });
+  $('lbNext').addEventListener('click', () => { if (activeLightboxIdx < galleryPhotos.length - 1) openLightbox(galleryPhotos[activeLightboxIdx + 1].id); });
+  $('lightbox').addEventListener('click', e => { if (e.target === $('lightbox')) closeLightbox(); });
+
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !$('menuPanel').hidden) setMenuOpen(false);
+    if (e.key === 'Escape' && $('cameraDialog').open) closeCamera();
+    if (!$('lightbox').open) return;
+    if (e.key === 'Escape') closeLightbox();
+    else if (e.key === 'ArrowLeft' && activeLightboxIdx > 0) openLightbox(galleryPhotos[activeLightboxIdx - 1].id);
+    else if (e.key === 'ArrowRight' && activeLightboxIdx < galleryPhotos.length - 1) openLightbox(galleryPhotos[activeLightboxIdx + 1].id);
+  });
+
+  on($('lbLike'), 'click', async () => {
+    const photo = galleryPhotos[activeLightboxIdx];
+    if (!photo) return;
+    const entry = reactionState.get(photo.id) || { count: 0, mine: false };
+    if (entry.mine) {
+      await run(sb.from('photo_reactions').delete().eq('photo_id', photo.id).eq('user_id', me.id));
+      entry.mine = false;
+      entry.count = Math.max(0, entry.count - 1);
+    } else {
+      await run(sb.from('photo_reactions').upsert({ photo_id: photo.id, user_id: me.id, emoji: '❤️' }));
+      entry.mine = true;
+      entry.count++;
+    }
+    reactionState.set(photo.id, entry);
+    updateLikeButton(photo.id);
+  });
+
+
+  on($('lbDownload'), 'click', async () => {
+    const photo = galleryPhotos[activeLightboxIdx];
+    if (!photo) return;
+    const url = await getFullSignedUrl(photo);
+    if (!url) throw new Error('Download link unavailable.');
+    try {
+      const res = await fetch(url);
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const ext = photo.file_key.split('.').pop() || 'jpg';
+      const a = Object.assign(document.createElement('a'), { href: objUrl, download: `family-${photo.id.slice(0, 8)}.${ext}` });
+      document.body.append?.(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+    } catch {
+      if (!openPhotoWindow(url)) say('Allow popups for this site to open photos in a new window.', true);
+    }
+  });
+
+  on($('lbCommentForm'), 'submit', async () => {
+    const photo = galleryPhotos[activeLightboxIdx];
+    if (!photo) return;
+    const body = $('lbCommentInput').value.trim();
+    if (!body) return;
+    await run(sb.from('photo_comments').insert({ photo_id: photo.id, body }));
+    $('lbCommentForm').reset();
+    await loadComments(photo);
+  });
+
+  on($('lbEditForm'), 'submit', async () => {
+    const photo = galleryPhotos[activeLightboxIdx];
+    if (!photo) return;
+    const visibility = $('lbVisibility').value;
+    const chosen = [...$('lbPeople').querySelectorAll('input:checked')].map(box => box.value);
     if (visibility === 'selected' && !chosen.length) throw new Error('Choose at least one person.');
 
-    const files = [...$('files').files];
-    if (!files.length) throw new Error('Choose at least one photo.');
+    const album = $('lbAlbumInput').value.trim() || null;
+    const caption = $('lbCaptionInput').value.trim() || null;
 
-    let uploadedAny = false;
-    try {
-      for (const [i, file] of files.entries()) {
-        say(`Uploading ${i + 1} of ${files.length}...`);
-        const blob = await shrink(file);
-        const id = uuid();
-        const file_key = `${me.id}/${id}.jpg`;
+    await run(sb.from('photos').update({ album, caption, visibility }).eq('id', photo.id));
+    await run(sb.from('photo_shares').delete().eq('photo_id', photo.id));
+    if (visibility === 'selected') {
+      await run(sb.from('photo_shares').insert(chosen.map(user_id => ({ photo_id: photo.id, user_id }))));
+    }
 
-        await run(sb.storage.from('photos').upload(file_key, blob, { contentType: 'image/jpeg' }));
-        try {
-          await run(sb.from('photos').insert({ id, family_id: family.id, file_key, visibility }));
-        } catch (err) {
-          await Promise.resolve(sb.storage.from('photos').remove([file_key])).catch(() => {});
-          throw err;
-        }
+    Object.assign(photo, { album, caption, visibility });
+    const fig = $('gallery').querySelector(`figure[data-id="${photo.id}"]`);
+    if (fig) updateTileCaption(fig, photo);
+    await refreshAlbums();
+    say('Saved.');
+    await openLightbox(photo.id);
+  });
 
-        if (visibility === 'selected') {
-          try {
-            await run(sb.from('photo_shares').insert(chosen.map(user_id => ({ photo_id: id, user_id }))));
-          } catch (err) {
-            await Promise.resolve(sb.from('photos').delete().eq('id', id)).catch(() => {});
-            await Promise.resolve(sb.storage.from('photos').remove([file_key])).catch(() => {});
-            throw err;
-          }
-        }
-        uploadedAny = true;
-      }
+  on($('lbDelete'), 'click', async () => {
+    const photo = galleryPhotos[activeLightboxIdx];
+    if (!photo || !confirm('Delete this photo for everyone?')) return;
+    await run(sb.from('photos').delete().eq('id', photo.id));
+    const keys = [photo.file_key, photo.thumb_key].filter(Boolean);
+    const { error: storageErr } = await sb.storage.from('photos').remove(keys);
 
-      $('upload').reset();
-      $('people').hidden = true;
-      say('Uploaded.');
-    } finally {
-      if (uploadedAny) {
-        await loadGallery(true).catch(err => say(err?.message || 'Uploaded, but failed to refresh gallery.', true));
-      }
+    galleryPhotos.splice(activeLightboxIdx, 1);
+    renderedIds.delete(photo.id);
+    shown = Math.max(0, shown - 1);
+    $('gallery').querySelector(`figure[data-id="${photo.id}"]`)?.remove();
+    $('photoCount').textContent = galleryPhotos.length ? `${galleryPhotos.length} shown` : '';
+    closeLightbox();
+    showEmptyStateIfNeeded();
+    await refreshAlbums().catch(() => { });
+    if (storageErr) say('Removed from gallery, but storage cleanup failed: ' + storageErr.message, true);
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && family && !$('app').hidden && Date.now() - urlsIssuedAt > SIGNED_REFRESH_MS) {
+      refreshVisibleUrls().catch(() => { });
     }
   });
 }
@@ -430,6 +1265,13 @@ function init() {
 
   sb.auth.onAuthStateChange((event, session) => {
     if (event === 'INITIAL_SESSION' || event === 'TOKEN_REFRESHED') return;
+    if (event === 'PASSWORD_RECOVERY') {
+      me = session?.user || null;
+      hideAllViews();
+      $('logout').hidden = !me;
+      $('recovery').hidden = false;
+      return;
+    }
     if (event === 'SIGNED_OUT') {
       if (me) start(null).catch(err => say(err?.message || 'Failed to sign out.', true));
       return;
