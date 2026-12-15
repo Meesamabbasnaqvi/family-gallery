@@ -4,8 +4,16 @@ const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_VIDEO_BYTES = 25 * 1024 * 1024;
 const SIGNED_URL_TTL = 3600;
 const SIGNED_REFRESH_MS = 45 * 60 * 1000;
+const MEDIA_CACHE_DB = 'fg-media-cache';
+const MAX_CACHED_BLOBS = 150;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VIDEO_EXT = { 'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov' };
+const CAM_FILTERS = {
+  none: 'none',
+  warm: 'sepia(0.32) saturate(1.4) brightness(1.06)',
+  bw: 'grayscale(1) contrast(1.22)',
+  retro: 'contrast(1.08) sepia(0.22) hue-rotate(-8deg) saturate(1.18)'
+};
 
 let sb;
 let me = null;
@@ -26,6 +34,10 @@ let camFacing = 'environment';
 let camMirrored = false;
 let camCapturedFile = null;
 let camPreviewUrl = null;
+let camRawCanvas = null;
+let camFilter = 'none';
+let camSticker = '';
+let camStickerPos = { x: 0.5, y: 0.28 };
 let installPromptEvent = null;
 let hasPendingShare = false;
 let ssOrder = [];
@@ -38,7 +50,9 @@ let ssSeq = 0;
 const galleryPhotos = [];
 const renderedIds = new Set();
 const fullUrlCache = new Map();
+const blobObjectUrls = new Map();
 const thumbIssuedAt = new Map();
+const missingThumbs = new Set();
 const retriedIds = new Set();
 const reactionState = new Map();
 
@@ -167,12 +181,191 @@ function formatDate(iso) {
   return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
 }
 
+function openMediaCacheDb() {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(MEDIA_CACHE_DB, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta');
+      if (!db.objectStoreNames.contains('blobs')) {
+        const blobs = db.createObjectStore('blobs', { keyPath: 'key' });
+        blobs.createIndex('savedAt', 'savedAt');
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  }).catch(() => null);
+}
+
+function revokeBlobUrls() {
+  if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    for (const url of blobObjectUrls.values()) URL.revokeObjectURL(url);
+  }
+  blobObjectUrls.clear();
+}
+
+function getOrCreateBlobUrl(storageKey, blob) {
+  if (!blob || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return null;
+  if (blobObjectUrls.has(storageKey)) return blobObjectUrls.get(storageKey);
+  const url = URL.createObjectURL(blob);
+  blobObjectUrls.set(storageKey, url);
+  return url;
+}
+
+async function cacheGetMeta(key) {
+  const db = await openMediaCacheDb();
+  if (!db) return null;
+  try {
+    return await new Promise((resolve, reject) => {
+      const req = db.transaction('meta', 'readonly').objectStore('meta').get(key);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
+async function cacheSetMeta(key, value) {
+  const db = await openMediaCacheDb();
+  if (!db) return;
+  try {
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('meta', 'readwrite');
+      tx.objectStore('meta').put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch { } finally {
+    db.close();
+  }
+}
+
+async function cacheClearMeta() {
+  const db = await openMediaCacheDb();
+  if (!db) return;
+  try {
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('meta', 'readwrite');
+      tx.objectStore('meta').clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch { } finally {
+    db.close();
+  }
+}
+
+async function cacheGetBlobsMap(ownerId, keys) {
+  const map = new Map();
+  const unique = [...new Set(keys.filter(Boolean))];
+  if (!unique.length || !ownerId) return map;
+  const db = await openMediaCacheDb();
+  if (!db) return map;
+  try {
+    await new Promise(resolve => {
+      const store = db.transaction('blobs', 'readonly').objectStore('blobs');
+      let remaining = unique.length;
+      for (const storageKey of unique) {
+        const req = store.get(`${ownerId}:${storageKey}`);
+        req.onsuccess = () => {
+          if (req.result?.blob) map.set(storageKey, req.result.blob);
+          if (--remaining === 0) resolve();
+        };
+        req.onerror = () => { if (--remaining === 0) resolve(); };
+      }
+    });
+  } catch { } finally {
+    db.close();
+  }
+  return map;
+}
+
+async function cachePutBlob(ownerId, storageKey, blob) {
+  if (!ownerId || !storageKey || !blob || blob.size > MAX_IMAGE_BYTES) return;
+  const db = await openMediaCacheDb();
+  if (!db) return;
+  try {
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('blobs', 'readwrite');
+      const store = tx.objectStore('blobs');
+      store.put({ key: `${ownerId}:${storageKey}`, ownerId, blob, savedAt: Date.now() });
+      const countReq = store.count();
+      countReq.onsuccess = () => {
+        let excess = countReq.result - MAX_CACHED_BLOBS;
+        if (excess <= 0) return;
+        const curReq = store.index('savedAt').openCursor();
+        curReq.onsuccess = () => {
+          const cursor = curReq.result;
+          if (!cursor || excess <= 0) return;
+          store.delete(cursor.primaryKey);
+          excess--;
+          cursor.continue();
+        };
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch { } finally {
+    db.close();
+  }
+}
+
+async function cacheDeleteBlobs(ownerId, keys) {
+  const unique = [...new Set(keys.filter(Boolean))];
+  if (!ownerId || !unique.length) return;
+  const db = await openMediaCacheDb();
+  if (!db) return;
+  try {
+    await new Promise(resolve => {
+      const tx = db.transaction('blobs', 'readwrite');
+      const store = tx.objectStore('blobs');
+      for (const k of unique) store.delete(`${ownerId}:${k}`);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch { } finally {
+    db.close();
+  }
+}
+
+async function clearMediaCache() {
+  revokeBlobUrls();
+  const db = await openMediaCacheDb();
+  if (!db) return;
+  try {
+    await new Promise(resolve => {
+      const tx = db.transaction(['meta', 'blobs'], 'readwrite');
+      tx.objectStore('meta').clear();
+      tx.objectStore('blobs').clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch { } finally {
+    db.close();
+  }
+}
+
+async function cacheImageFromUrl(ownerId, storageKey, url) {
+  if (!ownerId || !storageKey || !url || url.startsWith('blob:') || typeof fetch !== 'function') return;
+  try {
+    const res = await fetch(url);
+    if (!res.ok) return;
+    const blob = await res.blob();
+    if (blob.type?.startsWith('image/')) await cachePutBlob(ownerId, storageKey, blob);
+  } catch { }
+}
+
 function resetGalleryState() {
   galleryReq++;
   shown = 0;
   galleryPhotos.length = 0;
   renderedIds.clear();
   fullUrlCache.clear();
+  revokeBlobUrls();
   thumbIssuedAt.clear();
   retriedIds.clear();
   reactionState.clear();
@@ -264,7 +457,7 @@ function buildSlideshowOrder(keepPhotoId = null) {
 function scheduleNextSlide() {
   clearSlideshowTimer();
   if (!ssPlaying || ssOrder.length <= 1) return;
-  const delay = Math.max(2000, Number($('ssSpeed').value) || 10000);
+  const delay = Math.max(1000, Number($('ssSpeed').value) || 3000);
   ssTimer = setTimeout(() => stepSlideshow(1), delay);
 }
 
@@ -272,10 +465,12 @@ async function renderSlide(index) {
   if (!ssOrder.length) return closeSlideshow();
   const seq = ++ssSeq;
   clearSlideshowTimer();
+  $('ssHoldBadge').hidden = true;
   ssIndex = ((index % ssOrder.length) + ssOrder.length) % ssOrder.length;
   const photo = galleryPhotos[ssOrder[ssIndex]];
   if (!photo) return;
 
+  $('ssViewport').classList.toggle('is-video', photo.media_type === 'video');
   $('ssCounter').textContent = `${ssIndex + 1} / ${ssOrder.length}`;
   const ownerName = photo.owner_id === me.id ? 'You' : (names[photo.owner_id] || 'Family');
   const dateText = formatDate(photo.taken_at || photo.created_at);
@@ -306,7 +501,8 @@ async function renderSlide(index) {
     } else {
       const img = Object.assign(document.createElement('img'), {
         src: url,
-        alt: photo.caption || 'Family photo'
+        alt: photo.caption || 'Family photo',
+        draggable: false
       });
       img.addEventListener('error', () => { scheduleNextSlide(); });
       $('ssStage').replaceChildren(img);
@@ -369,15 +565,122 @@ function clearCameraPreview() {
   }
   camPreviewUrl = null;
   camCapturedFile = null;
+  camRawCanvas = null;
   $('camPreview').src = '';
+}
+
+function applyCameraFx() {
+  $('camViewport').dataset.filter = camFilter;
+  for (const btn of $('camFilters').children || []) {
+    btn.classList?.toggle('active', btn.dataset?.filter === camFilter);
+  }
+  for (const btn of $('camStickers').children || []) {
+    btn.classList?.toggle('active', (btn.dataset?.sticker || '') === camSticker);
+  }
+  $('camStickerClear').hidden = !camSticker;
+  $('camStickerToggle').classList?.toggle('active', Boolean(camSticker) || !$('camStickerTray').hidden);
+  const overlay = $('camStickerOverlay');
+  overlay.hidden = !camSticker;
+  overlay.textContent = camSticker;
+  overlay.style.left = `${camStickerPos.x * 100}%`;
+  overlay.style.top = `${camStickerPos.y * 100}%`;
+}
+
+function mapViewportPointToCanvas(normX, normY, canvasW, canvasH) {
+  const rect = $('camViewport').getBoundingClientRect?.();
+  if (!rect?.width || !rect?.height) return { x: normX * canvasW, y: normY * canvasH };
+  const scale = Math.max(rect.width / canvasW, rect.height / canvasH);
+  const drawnW = canvasW * scale;
+  const drawnH = canvasH * scale;
+  const offsetX = (drawnW - rect.width) / 2;
+  const offsetY = (drawnH - rect.height) / 2;
+  return {
+    x: (normX * rect.width + offsetX) / scale,
+    y: (normY * rect.height + offsetY) / scale
+  };
+}
+
+async function exportCameraFile() {
+  if (!camRawCanvas) return camCapturedFile;
+  if (camFilter === 'none' && !camSticker && camCapturedFile) return camCapturedFile;
+
+  const w = camRawCanvas.width;
+  const h = camRawCanvas.height;
+  const out = document.createElement('canvas');
+  out.width = w;
+  out.height = h;
+  const ctx = out.getContext('2d');
+  if (!ctx) throw new Error('Canvas 2D context is unavailable.');
+
+  ctx.filter = CAM_FILTERS[camFilter] || 'none';
+  ctx.drawImage(camRawCanvas, 0, 0, w, h);
+  ctx.filter = 'none';
+
+  if (camSticker) {
+    const pos = mapViewportPointToCanvas(camStickerPos.x, camStickerPos.y, w, h);
+    const size = Math.max(48, Math.round(Math.min(w, h) * 0.16));
+    ctx.font = `${size}px system-ui, "Apple Color Emoji", "Segoe UI Emoji", sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(camSticker, pos.x, pos.y);
+  }
+
+  const blob = await toJpegBlob(out, 0.92);
+  const name = `camera-${Date.now()}.jpg`;
+  return typeof File === 'function'
+    ? new File([blob], name, { type: 'image/jpeg', lastModified: Date.now() })
+    : Object.assign(blob, { name, lastModified: Date.now() });
+}
+
+function syncCamAudienceChips() {
+  const vis = $('camVisibility').value;
+  $('camAudiencePrivate').classList.toggle('active', vis === 'private');
+  $('camAudienceFamily').classList.toggle('active', vis === 'family');
+  if (vis !== 'selected') {
+    for (const box of $('camPeople').querySelectorAll('input')) box.checked = false;
+  }
+}
+
+function syncPeopleCheckboxes(fieldset, selectedSet = null, chipMode = false) {
+  const legend = fieldset.querySelector('legend');
+  if (legend) fieldset.replaceChildren(legend);
+  else fieldset.replaceChildren();
+
+  let otherCount = 0;
+  for (const [id, name] of Object.entries(names)) {
+    if (id === me.id) continue;
+    otherCount++;
+    const label = document.createElement('label');
+    if (chipMode) label.className = 'chip';
+    const box = Object.assign(document.createElement('input'), {
+      type: 'checkbox',
+      value: id,
+      checked: selectedSet ? selectedSet.has(id) : false
+    });
+    label.append(box, (chipMode ? '' : ' ') + name);
+    fieldset.append(label);
+  }
+  return otherCount;
+}
+
+function setStickerTrayOpen(open) {
+  $('camStickerTray').hidden = !open;
+  $('camStickerToggle').setAttribute('aria-expanded', String(Boolean(open)));
+  $('camStickerToggle').classList?.toggle('active', Boolean(camSticker) || open);
 }
 
 function closeCamera() {
   stopCameraStream();
   clearCameraPreview();
+  camFilter = 'none';
+  camSticker = '';
+  camStickerPos = { x: 0.5, y: 0.28 };
+  setStickerTrayOpen(false);
+  applyCameraFx();
   $('camMsg').hidden = true;
   $('camMsg').textContent = '';
   $('camShareOptions').hidden = true;
+  $('camShutterBar').hidden = false;
   const dlg = $('cameraDialog');
   if (dlg.open && typeof dlg.close === 'function') dlg.close();
   else dlg.open = false;
@@ -392,21 +695,24 @@ async function startCamera() {
 
   stopCameraStream();
   clearCameraPreview();
+  camFilter = 'none';
+  camSticker = '';
+  camStickerPos = { x: 0.5, y: 0.28 };
+  setStickerTrayOpen(false);
+  applyCameraFx();
   $('camMsg').hidden = true;
   $('camMsg').textContent = '';
   $('camVideo').hidden = false;
   $('camPreview').hidden = true;
+  $('camShutterBar').hidden = false;
   $('camSnap').hidden = false;
   $('camShareOptions').hidden = true;
   $('camAfterSnap').hidden = true;
 
-  const otherCount = syncPeopleCheckboxes($('camPeople'));
-  const selOpt = $('camVisibility').querySelector('option[value="selected"]');
-  if (selOpt) selOpt.disabled = otherCount === 0;
-  $('camAlbum').value = $('album').value;
-  $('camCaption').value = $('caption').value;
+  const otherCount = syncPeopleCheckboxes($('camPeople'), null, true);
+  $('camPeople').hidden = otherCount === 0;
   $('camVisibility').value = (otherCount === 0 && $('visibility').value === 'selected') ? 'family' : $('visibility').value;
-  $('camPeople').hidden = $('camVisibility').value !== 'selected' || otherCount === 0;
+  syncCamAudienceChips();
 
   const dlg = $('cameraDialog');
   if (!dlg.open) {
@@ -449,6 +755,7 @@ async function snapCameraPhoto() {
     ctx.scale(-1, 1);
   }
   ctx.drawImage(video, 0, 0, w, h);
+  camRawCanvas = canvas;
 
   const blob = await toJpegBlob(canvas, 0.92);
   const name = `camera-${Date.now()}.jpg`;
@@ -463,27 +770,10 @@ async function snapCameraPhoto() {
   }
   $('camVideo').hidden = true;
   $('camPreview').hidden = false;
+  $('camShutterBar').hidden = true;
   $('camSnap').hidden = true;
   $('camShareOptions').hidden = false;
   $('camAfterSnap').hidden = false;
-}
-
-function syncPeopleCheckboxes(fieldset, selectedSet = null) {
-  fieldset.replaceChildren(fieldset.querySelector('legend'));
-  let otherCount = 0;
-  for (const [id, name] of Object.entries(names)) {
-    if (id === me.id) continue;
-    otherCount++;
-    const label = document.createElement('label');
-    const box = Object.assign(document.createElement('input'), {
-      type: 'checkbox',
-      value: id,
-      checked: selectedSet ? selectedSet.has(id) : false
-    });
-    label.append(box, ' ' + name);
-    fieldset.append(label);
-  }
-  return otherCount;
 }
 
 function renderMembersSection(members) {
@@ -604,6 +894,7 @@ async function start(sessionOverride) {
     family = null;
     names = {};
     resetGalleryState();
+    await clearMediaCache();
     $('resend').hidden = true;
     $('inviteBanner').hidden = !storeGet('fg_pending_invite');
     $('auth').hidden = false;
@@ -758,16 +1049,51 @@ async function signKeysMap(keys) {
 }
 
 async function resolveGridUrls(photos) {
-  const primaryKeys = photos.map(p => p.thumb_key || (p.media_type === 'image' ? p.file_key : null));
-  const urlMap = await signKeysMap(primaryKeys);
+  const primaryKeys = photos.map(p => (
+    p.thumb_key && !missingThumbs.has(p.thumb_key)
+      ? p.thumb_key
+      : (p.media_type === 'image' ? p.file_key : null)
+  ));
+  const cachedBlobs = await cacheGetBlobsMap(me?.id, primaryKeys);
+  const urlMap = new Map();
+  const missingPrimary = [];
+
+  for (const key of new Set(primaryKeys.filter(Boolean))) {
+    const blob = cachedBlobs.get(key);
+    const blobUrl = blob ? getOrCreateBlobUrl(key, blob) : null;
+    if (blobUrl) urlMap.set(key, blobUrl);
+    else missingPrimary.push(key);
+  }
+
+  if (missingPrimary.length) {
+    const signedMap = await signKeysMap(missingPrimary);
+    for (const [k, v] of signedMap) {
+      urlMap.set(k, v);
+      if (v) cacheImageFromUrl(me?.id, k, v);
+      else missingThumbs.add(k);
+    }
+  }
 
   // Fall back to full image if a thumbnail object is missing or unreadable
   const fallbackKeys = photos
     .filter(p => p.media_type === 'image' && p.thumb_key && !urlMap.get(p.thumb_key))
     .map(p => p.file_key);
   if (fallbackKeys.length) {
-    const fbMap = await signKeysMap(fallbackKeys);
-    for (const [k, v] of fbMap) urlMap.set(k, v);
+    const fbBlobs = await cacheGetBlobsMap(me?.id, fallbackKeys);
+    const missingFb = [];
+    for (const key of new Set(fallbackKeys)) {
+      const blob = fbBlobs.get(key);
+      const blobUrl = blob ? getOrCreateBlobUrl(key, blob) : null;
+      if (blobUrl) urlMap.set(key, blobUrl);
+      else missingFb.push(key);
+    }
+    if (missingFb.length) {
+      const fbMap = await signKeysMap(missingFb);
+      for (const [k, v] of fbMap) {
+        urlMap.set(k, v);
+        if (v) cacheImageFromUrl(me?.id, k, v);
+      }
+    }
   }
   return urlMap;
 }
@@ -841,27 +1167,115 @@ async function refreshStaleUrls(force = false) {
   }
 }
 
-async function loadGallery(reset) {
-  if (reset) resetGalleryState();
-  const req = ++galleryReq;
+function applyReactionsToState(photos, reactions) {
+  for (const p of photos) reactionState.set(p.id, { count: 0, mine: false });
+  for (const r of reactions || []) {
+    const entry = reactionState.get(r.photo_id);
+    if (!entry) continue;
+    entry.count++;
+    if (r.user_id === me.id) entry.mine = true;
+  }
+}
 
-  let query = sb.from('photos')
-    .select('id, owner_id, file_key, thumb_key, media_type, caption, album, taken_at, created_at, visibility')
+function appendPhotoFigures(photos, urlMap) {
+  const emptyEl = $('gallery').querySelector('.empty');
+  if (emptyEl) emptyEl.remove();
+
+  const issuedAt = Date.now();
+  for (const photo of photos) {
+    renderedIds.add(photo.id);
+    galleryPhotos.push(photo);
+    const keyUsed = photo.thumb_key && urlMap.get(photo.thumb_key)
+      ? photo.thumb_key
+      : (photo.media_type === 'image' ? photo.file_key : null);
+    const url = keyUsed ? urlMap.get(keyUsed) || null : null;
+    if (url) {
+      thumbIssuedAt.set(photo.id, url.startsWith('blob:') ? Number.MAX_SAFE_INTEGER : issuedAt);
+      if (keyUsed === photo.file_key && !url.startsWith('blob:')) {
+        fullUrlCache.set(photo.file_key, { url, issuedAt });
+      }
+    }
+    $('gallery').append(buildPhotoFigure(photo, url, keyUsed));
+  }
+
+  $('photoCount').textContent = `${galleryPhotos.length} shown`;
+  $('slideshowBtn').hidden = !galleryPhotos.length;
+}
+
+async function checkForNewPhotos(albumFilter) {
+  let headQuery = sb.from('photos')
+    .select('id, created_at', { count: 'exact' })
+    .eq('family_id', family.id)
+    .order('created_at', { ascending: false })
+    .order('id', { ascending: false })
+    .limit(1);
+  if (albumFilter) headQuery = headQuery.eq('album', albumFilter);
+  const { data, count, error } = await headQuery;
+  if (error) throw error;
+  return { latestId: data?.[0]?.id || null, totalCount: count ?? 0 };
+}
+
+async function loadGallery(reset, forceSync = false) {
+  if (reset) resetGalleryState();
+  if (forceSync) missingThumbs.clear();
+  let req = ++galleryReq;
+  const albumFilter = $('albumFilter').value;
+  const metaKey = `${me.id}:${family.id}:${albumFilter}`;
+
+  if (reset && !forceSync) {
+    const cached = await cacheGetMeta(metaKey);
+    if (req !== galleryReq) return;
+    if (cached && Array.isArray(cached.photos)) {
+      if (cached.photos.length) {
+        const cachedUrlMap = await resolveGridUrls(cached.photos);
+        if (req !== galleryReq) return;
+        applyReactionsToState(cached.photos, cached.reactions || []);
+        appendPhotoFigures(cached.photos, cachedUrlMap);
+        shown = cached.photos.length;
+        $('more').hidden = cached.totalCount <= cached.photos.length;
+      } else {
+        $('more').hidden = true;
+        showEmptyStateIfNeeded();
+      }
+
+      // Check only if something was added or removed before re-fetching full list
+      try {
+        const { latestId, totalCount } = await checkForNewPhotos(albumFilter);
+        if (req !== galleryReq) return;
+        if (totalCount === cached.totalCount && latestId === (cached.photos[0]?.id || null)) {
+          return;
+        }
+      } catch {
+        return;
+      }
+
+      resetGalleryState();
+      req = ++galleryReq;
+    }
+  }
+
+  const cols = 'id, owner_id, file_key, thumb_key, media_type, caption, album, taken_at, created_at, visibility';
+  let query = (reset
+    ? sb.from('photos').select(cols, { count: 'exact' })
+    : sb.from('photos').select(cols))
     .eq('family_id', family.id)
     .order('created_at', { ascending: false })
     .order('id', { ascending: false })
     .range(shown, shown + PAGE - 1);
 
-  const albumFilter = $('albumFilter').value;
   if (albumFilter) query = query.eq('album', albumFilter);
 
-  const photos = await run(query);
+  const res = await query;
+  if (res.error) throw res.error;
   if (req !== galleryReq) return;
 
+  const photos = res.data || [];
+  const totalCount = reset ? (res.count ?? photos.length) : null;
   $('more').hidden = photos.length < PAGE;
   shown += photos.length;
 
   if (reset && !photos.length) {
+    await cacheSetMeta(metaKey, { totalCount: 0, photos: [], reactions: [], savedAt: Date.now() });
     showEmptyStateIfNeeded();
     return;
   }
@@ -875,44 +1289,31 @@ async function loadGallery(reset) {
   ]);
   if (req !== galleryReq) return;
 
-  for (const p of fresh) reactionState.set(p.id, { count: 0, mine: false });
-  for (const r of reactions) {
-    const entry = reactionState.get(r.photo_id);
-    if (!entry) continue;
-    entry.count++;
-    if (r.user_id === me.id) entry.mine = true;
+  applyReactionsToState(fresh, reactions);
+  appendPhotoFigures(fresh, urlMap);
+
+  if (reset) {
+    await cacheSetMeta(metaKey, { totalCount, photos, reactions, savedAt: Date.now() });
   }
-
-  const emptyEl = $('gallery').querySelector('.empty');
-  if (emptyEl) emptyEl.remove();
-
-  const issuedAt = Date.now();
-  for (const photo of fresh) {
-    renderedIds.add(photo.id);
-    galleryPhotos.push(photo);
-    const keyUsed = photo.thumb_key && urlMap.get(photo.thumb_key)
-      ? photo.thumb_key
-      : (photo.media_type === 'image' ? photo.file_key : null);
-    const signedUrl = keyUsed ? urlMap.get(keyUsed) || null : null;
-    if (signedUrl) {
-      thumbIssuedAt.set(photo.id, issuedAt);
-      if (keyUsed === photo.file_key) fullUrlCache.set(photo.file_key, { url: signedUrl, issuedAt });
-    }
-    $('gallery').append(buildPhotoFigure(photo, signedUrl, keyUsed));
-  }
-
-  $('photoCount').textContent = `${galleryPhotos.length} shown`;
-  $('slideshowBtn').hidden = !galleryPhotos.length;
 }
 
 async function getFullSignedUrl(photo, forceFresh = false) {
+  if (!forceFresh && photo.media_type === 'image') {
+    const cachedBlobs = await cacheGetBlobsMap(me?.id, [photo.file_key]);
+    const blob = cachedBlobs.get(photo.file_key);
+    const blobUrl = blob ? getOrCreateBlobUrl(photo.file_key, blob) : null;
+    if (blobUrl) return blobUrl;
+  }
   const cached = fullUrlCache.get(photo.file_key);
   if (!forceFresh && cached && Date.now() - cached.issuedAt < SIGNED_REFRESH_MS) {
     return cached.url;
   }
   await sb.auth.getSession().catch(() => { });
   const { signedUrl } = await run(sb.storage.from('photos').createSignedUrl(photo.file_key, SIGNED_URL_TTL));
-  if (signedUrl) fullUrlCache.set(photo.file_key, { url: signedUrl, issuedAt: Date.now() });
+  if (signedUrl) {
+    fullUrlCache.set(photo.file_key, { url: signedUrl, issuedAt: Date.now() });
+    if (photo.media_type === 'image') cacheImageFromUrl(me?.id, photo.file_key, signedUrl);
+  }
   return signedUrl;
 }
 
@@ -1290,6 +1691,8 @@ async function uploadFiles(files, opts = null) {
       }
     }
     uploadedAny = true;
+    if (prepared.mediaType === 'image') await cachePutBlob(me.id, file_key, prepared.mainBlob);
+    if (thumb_key && prepared.thumbBlob) await cachePutBlob(me.id, thumb_key, prepared.thumbBlob);
     completed++;
     say(`Uploaded ${completed} of ${files.length}...`);
   }
@@ -1312,8 +1715,9 @@ async function uploadFiles(files, opts = null) {
   } finally {
     $('cancelUpload').hidden = true;
     if (uploadedAny) {
+      await cacheClearMeta();
       await refreshAlbums().catch(() => { });
-      await loadGallery(true).catch(err => say(err?.message || 'Uploaded, but failed to refresh gallery.', true));
+      await loadGallery(true, true).catch(err => say(err?.message || 'Uploaded, but failed to refresh gallery.', true));
     }
   }
 }
@@ -1449,6 +1853,7 @@ function bindEvents() {
 
   on($('logout'), 'click', async () => {
     editingProfile = false;
+    await clearMediaCache();
     try { await run(sb.auth.signOut()); } catch { await sb.auth.signOut({ scope: 'local' }); }
     await start(null);
   });
@@ -1472,6 +1877,10 @@ function bindEvents() {
   });
 
   on($('more'), 'click', () => loadGallery(false));
+  on($('refreshBtn'), 'click', async () => {
+    await refreshAlbums().catch(() => { });
+    await loadGallery(true, true);
+  });
   $('albumFilter').addEventListener('change', () => {
     loadGallery(true).catch(err => say(err?.message || 'Failed to filter gallery.', true));
   });
@@ -1513,15 +1922,69 @@ function bindEvents() {
   });
   on($('camSnap'), 'click', () => snapCameraPhoto());
   on($('camRetake'), 'click', () => startCamera());
-  $('camVisibility').addEventListener('change', e => {
-    $('camPeople').hidden = e.target.value !== 'selected';
-    $('camMsg').hidden = true;
+  $('camFilters').addEventListener('click', e => {
+    const btn = e.target.closest?.('[data-filter]');
+    if (!btn) return;
+    camFilter = btn.dataset.filter || 'none';
+    applyCameraFx();
+    btn.scrollIntoView?.({ inline: 'center', behavior: 'smooth', block: 'nearest' });
+  });
+  $('camStickerToggle').addEventListener('click', e => {
+    e.stopPropagation();
+    setStickerTrayOpen($('camStickerTray').hidden);
+  });
+  $('camStickerClear').addEventListener('click', () => {
+    camSticker = '';
+    setStickerTrayOpen(false);
+    applyCameraFx();
+  });
+  $('camStickers').addEventListener('click', e => {
+    const btn = e.target.closest?.('[data-sticker]');
+    if (!btn) return;
+    camSticker = btn.dataset.sticker || '';
+    setStickerTrayOpen(false);
+    applyCameraFx();
   });
 
-  $('camQueue').addEventListener('click', () => {
-    if (camCapturedFile) addPendingFiles([camCapturedFile]);
-    $('album').value = $('camAlbum').value;
-    $('caption').value = $('camCaption').value;
+  let draggingSticker = false;
+  $('camStickerOverlay').addEventListener('pointerdown', e => {
+    draggingSticker = true;
+    $('camStickerOverlay').setPointerCapture?.(e.pointerId);
+  });
+  $('camViewport').addEventListener('pointermove', e => {
+    if (!draggingSticker) return;
+    const rect = $('camViewport').getBoundingClientRect?.();
+    if (!rect?.width || !rect?.height) return;
+    camStickerPos = {
+      x: Math.min(0.9, Math.max(0.1, (e.clientX - rect.left) / rect.width)),
+      y: Math.min(0.72, Math.max(0.12, (e.clientY - rect.top) / rect.height))
+    };
+    applyCameraFx();
+  });
+  const stopStickerDrag = () => { draggingSticker = false; };
+  $('camViewport').addEventListener('pointerup', stopStickerDrag);
+  $('camViewport').addEventListener('pointercancel', stopStickerDrag);
+
+  $('camAudiencePrivate').addEventListener('click', () => {
+    $('camVisibility').value = 'private';
+    $('camMsg').hidden = true;
+    syncCamAudienceChips();
+  });
+  $('camAudienceFamily').addEventListener('click', () => {
+    $('camVisibility').value = 'family';
+    $('camMsg').hidden = true;
+    syncCamAudienceChips();
+  });
+  $('camPeople').addEventListener('change', () => {
+    const anyChecked = [...$('camPeople').querySelectorAll('input:checked')].length > 0;
+    $('camVisibility').value = anyChecked ? 'selected' : 'private';
+    $('camMsg').hidden = true;
+    syncCamAudienceChips();
+  });
+
+  on($('camQueue'), 'click', async () => {
+    const file = await exportCameraFile();
+    if (file) addPendingFiles([file]);
     $('visibility').value = $('camVisibility').value;
     const picked = new Set([...$('camPeople').querySelectorAll('input:checked')].map(b => b.value));
     syncPeopleCheckboxes($('people'), picked);
@@ -1530,7 +1993,7 @@ function bindEvents() {
     openUploadDialog();
   });
   on($('camSend'), 'click', async () => {
-    if (!camCapturedFile) return;
+    if (!camCapturedFile && !camRawCanvas) return;
     const visibility = $('camVisibility').value;
     const chosen = [...$('camPeople').querySelectorAll('input:checked')].map(box => box.value);
     if (visibility === 'selected' && !chosen.length) {
@@ -1538,14 +2001,12 @@ function bindEvents() {
       $('camMsg').hidden = false;
       return;
     }
-    const album = $('camAlbum').value.trim() || null;
-    const caption = $('camCaption').value.trim() || null;
-    const file = camCapturedFile;
+    const file = await exportCameraFile();
     closeCamera();
     const btn = $('uploadBtn');
     btn.disabled = true;
     try {
-      await uploadFiles([file], { visibility, chosen, album, caption });
+      await uploadFiles([file], { visibility, chosen, album: null, caption: null });
     } finally {
       btn.disabled = false;
     }
@@ -1612,8 +2073,10 @@ function bindEvents() {
     const photo = galleryPhotos[activeLightboxIdx];
     if (!photo) return;
     const cached = fullUrlCache.get(photo.file_key);
-    if (cached && Date.now() - cached.issuedAt < SIGNED_REFRESH_MS) {
-      if (!openPhotoWindow(cached.url)) say('Allow popups for this site to open photos in a new window.', true);
+    const syncUrl = (photo.media_type === 'image' ? blobObjectUrls.get(photo.file_key) : null)
+      || (cached && Date.now() - cached.issuedAt < SIGNED_REFRESH_MS ? cached.url : null);
+    if (syncUrl) {
+      if (!openPhotoWindow(syncUrl)) say('Allow popups for this site to open photos in a new window.', true);
       return;
     }
     getFullSignedUrl(photo, true)
@@ -1670,6 +2133,7 @@ function bindEvents() {
     }
 
     Object.assign(photo, { album, caption, visibility });
+    await cacheClearMeta();
     const fig = $('gallery').querySelector(`figure[data-id="${photo.id}"]`);
     if (fig) updateTileCaption(fig, photo);
     await refreshAlbums();
@@ -1683,6 +2147,8 @@ function bindEvents() {
     await run(sb.from('photos').delete().eq('id', photo.id));
     const keys = [photo.file_key, photo.thumb_key].filter(Boolean);
     const { error: storageErr } = await sb.storage.from('photos').remove(keys);
+    await cacheDeleteBlobs(me.id, keys);
+    await cacheClearMeta();
 
     galleryPhotos.splice(activeLightboxIdx, 1);
     renderedIds.delete(photo.id);
@@ -1695,6 +2161,47 @@ function bindEvents() {
     await refreshAlbums().catch(() => { });
     if (storageErr) say('Removed from gallery, but storage cleanup failed: ' + storageErr.message, true);
   });
+
+  const bindSlideshowTapZone = (el, delta) => {
+    let holdTimer = null;
+    let didHold = false;
+    let wasPlaying = false;
+    let active = false;
+
+    const release = triggerTap => {
+      if (!active) return;
+      active = false;
+      if (holdTimer) {
+        clearTimeout(holdTimer);
+        holdTimer = null;
+      }
+      $('ssHoldBadge').hidden = true;
+      if (didHold) {
+        if (wasPlaying && ssPlaying) scheduleNextSlide();
+        return;
+      }
+      if (triggerTap) stepSlideshow(delta);
+    };
+
+    el.addEventListener('pointerdown', e => {
+      if (e.button !== undefined && e.button !== 0) return;
+      active = true;
+      didHold = false;
+      wasPlaying = ssPlaying;
+      holdTimer = setTimeout(() => {
+        if (!active) return;
+        didHold = true;
+        clearSlideshowTimer();
+        $('ssHoldBadge').hidden = false;
+      }, 180);
+    });
+    el.addEventListener('pointerup', () => release(true));
+    el.addEventListener('pointercancel', () => release(false));
+    el.addEventListener('pointerleave', () => release(false));
+  };
+
+  bindSlideshowTapZone($('ssTapLeft'), -1);
+  bindSlideshowTapZone($('ssTapRight'), 1);
 
   $('slideshowBtn').addEventListener('click', openSlideshow);
   $('ssClose').addEventListener('click', closeSlideshow);

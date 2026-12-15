@@ -1,10 +1,10 @@
-const CACHE_NAME = 'family-gallery-shell-v1';
+const CACHE_NAME = 'family-gallery-shell-v5';
 const SHELL_ASSETS = [
   './',
   './index.html',
-  './style.css?v=8',
-  './config.js?v=8',
-  './app.js?v=8',
+  './style.css?v=12',
+  './config.js?v=12',
+  './app.js?v=12',
   './manifest.webmanifest',
   './icons/icon-192.png',
   './icons/icon-512.png'

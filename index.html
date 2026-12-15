@@ -11,7 +11,7 @@
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="apple-touch-icon" href="icons/icon-192.png">
   <link rel="icon" type="image/png" href="icons/icon-192.png">
-  <link rel="stylesheet" href="style.css?v=8">
+  <link rel="stylesheet" href="style.css?v=12">
 </head>
 
 <body>
@@ -107,6 +107,7 @@
         <span id="photoCount" class="muted"></span>
       </div>
       <div class="row">
+        <button id="refreshBtn" type="button" class="plain" title="Check for new photos">Refresh</button>
         <button id="slideshowBtn" type="button" class="plain" hidden>Slideshow</button>
         <button id="openUploadBtn" type="button">+ Add memories</button>
         <button id="quickCameraBtn" type="button" class="plain">Camera</button>
@@ -200,46 +201,101 @@
     </div>
   </dialog>
 
-  <dialog id="cameraDialog">
-    <div class="lb-head row between">
-      <strong>Camera</strong>
-      <div class="row">
-        <button id="camMirror" type="button" class="plain">Mirror</button>
-        <button id="camFlip" type="button" class="plain">Flip camera</button>
-        <button id="camClose" type="button" class="plain" aria-label="Close">&times;</button>
-      </div>
-    </div>
-    <div class="cam-stage">
+  <dialog id="cameraDialog" class="cam-dialog">
+    <div id="camViewport" class="cam-viewport" data-filter="none">
       <video id="camVideo" autoplay playsinline muted></video>
       <img id="camPreview" alt="Captured photo preview" hidden>
-    </div>
-    <p id="camMsg" class="err-inline" hidden></p>
-    <div id="camShareOptions" class="stack cam-actions" hidden>
-      <input id="camAlbum" list="albumList" placeholder="Album / event (optional)" maxlength="80">
-      <input id="camCaption" placeholder="Caption (optional)" maxlength="300">
-      <label class="stack">Who can see this?
-        <select id="camVisibility">
-          <option value="private">Only me</option>
-          <option value="family">Whole family</option>
-          <option value="selected">Selected people</option>
-        </select>
-      </label>
-      <fieldset id="camPeople" hidden>
-        <legend>Send to</legend>
-      </fieldset>
-    </div>
-    <div class="row between cam-actions">
-      <button id="camSnap" type="button">Take photo</button>
-      <div id="camAfterSnap" class="row" hidden>
-        <button id="camRetake" type="button" class="plain">Retake</button>
-        <button id="camQueue" type="button" class="plain">Add to queue</button>
-        <button id="camSend" type="button">Send photo</button>
+      <div id="camStickerOverlay" class="cam-sticker-overlay" hidden></div>
+      <div class="cam-top row between">
+        <button id="camClose" type="button" class="cam-pill" aria-label="Close">&times;</button>
+        <div class="row">
+          <button id="camMirror" type="button" class="cam-pill">Mirror</button>
+          <button id="camFlip" type="button" class="cam-pill">Flip</button>
+        </div>
+      </div>
+      <div class="cam-right-tools">
+        <button id="camStickerToggle" type="button" class="cam-tool-btn" aria-label="Stickers" aria-expanded="false">😊</button>
+      </div>
+      <div id="camStickerTray" class="cam-sticker-tray" hidden>
+        <div class="row between">
+          <span class="cam-label">Stickers</span>
+          <button id="camStickerClear" type="button" class="cam-pill" hidden>Remove</button>
+        </div>
+        <div id="camStickers" class="cam-sticker-grid" role="group" aria-label="Stickers">
+          <button type="button" class="cam-sticker-btn" data-sticker="❤️">❤️</button>
+          <button type="button" class="cam-sticker-btn" data-sticker="😂">😂</button>
+          <button type="button" class="cam-sticker-btn" data-sticker="😍">😍</button>
+          <button type="button" class="cam-sticker-btn" data-sticker="🥳">🥳</button>
+          <button type="button" class="cam-sticker-btn" data-sticker="🎉">🎉</button>
+          <button type="button" class="cam-sticker-btn" data-sticker="✨">✨</button>
+          <button type="button" class="cam-sticker-btn" data-sticker="🌟">🌟</button>
+          <button type="button" class="cam-sticker-btn" data-sticker="🔥">🔥</button>
+          <button type="button" class="cam-sticker-btn" data-sticker="😎">😎</button>
+          <button type="button" class="cam-sticker-btn" data-sticker="🥰">🥰</button>
+          <button type="button" class="cam-sticker-btn" data-sticker="🙌">🙌</button>
+          <button type="button" class="cam-sticker-btn" data-sticker="👏">👏</button>
+          <button type="button" class="cam-sticker-btn" data-sticker="🎂">🎂</button>
+          <button type="button" class="cam-sticker-btn" data-sticker="🍕">🍕</button>
+          <button type="button" class="cam-sticker-btn" data-sticker="☕">☕</button>
+          <button type="button" class="cam-sticker-btn" data-sticker="🌸">🌸</button>
+          <button type="button" class="cam-sticker-btn" data-sticker="🌈">🌈</button>
+          <button type="button" class="cam-sticker-btn" data-sticker="🐶">🐶</button>
+          <button type="button" class="cam-sticker-btn" data-sticker="🏡">🏡</button>
+          <button type="button" class="cam-sticker-btn" data-sticker="👨‍👩‍👧‍👦">👨‍👩‍👧‍👦</button>
+        </div>
+      </div>
+      <div class="cam-bottom-stack">
+        <div id="camFilters" class="cam-filter-rail" role="group" aria-label="Camera filters">
+          <button type="button" class="cam-filter-bubble active" data-filter="none">
+            <span class="swatch swatch-none"></span><span>Normal</span>
+          </button>
+          <button type="button" class="cam-filter-bubble" data-filter="warm">
+            <span class="swatch swatch-warm"></span><span>Golden</span>
+          </button>
+          <button type="button" class="cam-filter-bubble" data-filter="bw">
+            <span class="swatch swatch-bw"></span><span>Noir</span>
+          </button>
+          <button type="button" class="cam-filter-bubble" data-filter="retro">
+            <span class="swatch swatch-retro"></span><span>Retro</span>
+          </button>
+        </div>
+        <div id="camShutterBar" class="cam-shutter-bar">
+          <button id="camSnap" type="button" class="cam-shutter" aria-label="Take photo"></button>
+        </div>
+        <div id="camShareOptions" class="cam-send-sheet" hidden>
+          <p id="camMsg" class="err-inline" hidden></p>
+          <div class="cam-audience">
+            <span class="cam-label">Send to:</span>
+            <div class="cam-chips">
+              <button id="camAudiencePrivate" type="button" class="chip" data-vis="private">Only me</button>
+              <button id="camAudienceFamily" type="button" class="chip" data-vis="family">Whole family</button>
+            </div>
+            <div id="camPeople" class="cam-chips"></div>
+            <select id="camVisibility" hidden>
+              <option value="private">Only me</option>
+              <option value="family">Whole family</option>
+              <option value="selected">Selected people</option>
+            </select>
+          </div>
+          <div id="camAfterSnap" class="row between" hidden>
+            <button id="camRetake" type="button" class="cam-pill">Retake</button>
+            <div class="row">
+              <button id="camQueue" type="button" class="cam-pill">Queue</button>
+              <button id="camSend" type="button" class="cam-send-btn">Send &#10148;</button>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   </dialog>
 
   <dialog id="slideshowDialog" class="slideshow-dialog">
-    <div id="ssStage" class="ss-stage"></div>
+    <div id="ssViewport" class="ss-viewport">
+      <div id="ssStage" class="ss-stage"></div>
+      <div id="ssTapLeft" class="ss-tap ss-left" aria-label="Previous photo"></div>
+      <div id="ssTapRight" class="ss-tap ss-right" aria-label="Next photo"></div>
+      <div id="ssHoldBadge" class="ss-hold-badge" hidden>Paused</div>
+    </div>
     <div class="ss-overlay row between">
       <div class="ss-meta">
         <strong id="ssCounter"></strong>
@@ -250,10 +306,10 @@
         <button id="ssToggle" type="button">Pause</button>
         <button id="ssNext" type="button" class="plain" aria-label="Next">&rarr;</button>
         <select id="ssSpeed" aria-label="Slide duration">
+          <option value="2000">2s</option>
+          <option value="3000" selected>3s</option>
           <option value="5000">5s</option>
-          <option value="10000" selected>10s</option>
-          <option value="30000">30s</option>
-          <option value="60000">60s</option>
+          <option value="10000">10s</option>
         </select>
         <button id="ssShuffle" type="button" class="plain">Shuffle: Off</button>
         <button id="ssFullscreen" type="button" class="plain">Fullscreen</button>
@@ -263,8 +319,8 @@
   </dialog>
 
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2" crossorigin="anonymous"></script>
-  <script src="config.js?v=8"></script>
-  <script src="app.js?v=8"></script>
+  <script src="config.js?v=12"></script>
+  <script src="app.js?v=12"></script>
 </body>
 
 </html>
