@@ -1,0 +1,20 @@
+{
+  "name": "family-gallery",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Private family gallery, albums, chat, and snaps app",
+  "scripts": {
+    "build:web": "node scripts/copy-web.js",
+    "cap:sync": "npm run build:web && npx cap sync android",
+    "cap:open": "npx cap open android"
+  },
+  "dependencies": {
+    "@capacitor/android": "^7.4.0",
+    "@capacitor/core": "^7.4.0",
+    "@capacitor/filesystem": "^7.1.0",
+    "@capacitor/network": "^7.0.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.4.0"
+  }
+}

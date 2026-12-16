@@ -1,0 +1,8 @@
+{
+  "appId": "com.familygallery.app",
+  "appName": "Family Gallery",
+  "webDir": "www",
+  "android": {
+    "allowMixedContent": false
+  }
+}

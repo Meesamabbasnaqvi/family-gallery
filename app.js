@@ -5,7 +5,70 @@ const MAX_VIDEO_BYTES = 25 * 1024 * 1024;
 const SIGNED_URL_TTL = 3600;
 const SIGNED_REFRESH_MS = 45 * 60 * 1000;
 const MEDIA_CACHE_DB = 'fg-media-cache';
-const MAX_CACHED_BLOBS = 150;
+const MEDIA_CACHE_VERSION = 2;
+const MAX_CACHED_BLOBS = 500;
+const cleanedSnapKeys = new Set();
+let outboxFlushing = false;
+let capOnline = null;
+
+const isNativeCap = () => Boolean(typeof window !== 'undefined' && window.Capacitor?.isNativePlatform?.());
+const nativeFs = () => (isNativeCap() ? window.Capacitor?.Plugins?.Filesystem || null : null);
+const nativeNet = () => (isNativeCap() ? window.Capacitor?.Plugins?.Network || null : null);
+const isAppOffline = () => capOnline === false || (typeof navigator !== 'undefined' && navigator.onLine === false);
+const isLocalMediaUrl = url => Boolean(url && (url.startsWith('blob:') || url.includes('/_capacitor_file_/') || url.startsWith('capacitor://')));
+
+function nativeMediaPath(ownerId, storageKey) {
+  return `fg-media/${ownerId}/${String(storageKey || '').replace(/^\/+/, '')}`;
+}
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const s = String(reader.result || '');
+      const idx = s.indexOf(',');
+      resolve(idx !== -1 ? s.slice(idx + 1) : s);
+    };
+    reader.onerror = () => reject(reader.error || new Error('Failed to encode file.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function nativeGetCachedUrlsMap(ownerId, keys) {
+  const map = new Map();
+  const fs = nativeFs();
+  const convert = typeof window !== 'undefined' ? window.Capacitor?.convertFileSrc : null;
+  if (!fs || !convert || !ownerId) return map;
+  await Promise.all([...new Set(keys.filter(Boolean))].map(async key => {
+    const path = nativeMediaPath(ownerId, key);
+    try {
+      await fs.stat({ path, directory: 'DATA' });
+      const { uri } = await fs.getUri({ path, directory: 'DATA' });
+      if (uri) map.set(key, convert(uri));
+    } catch { }
+  }));
+  return map;
+}
+
+async function nativeWriteBlob(ownerId, storageKey, blob) {
+  const fs = nativeFs();
+  if (!fs || !ownerId || !storageKey || !blob) return false;
+  try {
+    const data = await blobToBase64(blob);
+    await fs.writeFile({ path: nativeMediaPath(ownerId, storageKey), data, directory: 'DATA', recursive: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function nativeDeleteKeys(ownerId, keys) {
+  const fs = nativeFs();
+  if (!fs || !ownerId) return;
+  await Promise.all([...new Set(keys.filter(Boolean))].map(key =>
+    Promise.resolve(fs.deleteFile({ path: nativeMediaPath(ownerId, key), directory: 'DATA' })).catch(() => { })
+  ));
+}
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VIDEO_EXT = { 'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov' };
 const CAM_FILTERS = {
@@ -199,13 +262,17 @@ function formatDate(iso) {
 function openMediaCacheDb() {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(MEDIA_CACHE_DB, 1);
+    const req = indexedDB.open(MEDIA_CACHE_DB, MEDIA_CACHE_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta');
       if (!db.objectStoreNames.contains('blobs')) {
         const blobs = db.createObjectStore('blobs', { keyPath: 'key' });
         blobs.createIndex('savedAt', 'savedAt');
+      }
+      if (!db.objectStoreNames.contains('outbox')) {
+        const outbox = db.createObjectStore('outbox', { keyPath: 'id' });
+        outbox.createIndex('createdAt', 'createdAt');
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -299,8 +366,24 @@ async function cacheGetBlobsMap(ownerId, keys) {
   return map;
 }
 
+async function getCachedUrlsMap(ownerId, keys) {
+  const unique = [...new Set((keys || []).filter(Boolean))];
+  if (!unique.length || !ownerId) return new Map();
+  const urlMap = await nativeGetCachedUrlsMap(ownerId, unique);
+  const remaining = unique.filter(k => !urlMap.has(k));
+  if (remaining.length) {
+    const blobMap = await cacheGetBlobsMap(ownerId, remaining);
+    for (const [k, blob] of blobMap) {
+      const u = getOrCreateBlobUrl(k, blob);
+      if (u) urlMap.set(k, u);
+    }
+  }
+  return urlMap;
+}
+
 async function cachePutBlob(ownerId, storageKey, blob) {
   if (!ownerId || !storageKey || !blob || blob.size > MAX_IMAGE_BYTES) return;
+  if (await nativeWriteBlob(ownerId, storageKey, blob)) return;
   const db = await openMediaCacheDb();
   if (!db) return;
   try {
@@ -332,6 +415,7 @@ async function cachePutBlob(ownerId, storageKey, blob) {
 async function cacheDeleteBlobs(ownerId, keys) {
   const unique = [...new Set(keys.filter(Boolean))];
   if (!ownerId || !unique.length) return;
+  await nativeDeleteKeys(ownerId, unique);
   const db = await openMediaCacheDb();
   if (!db) return;
   try {
@@ -349,13 +433,20 @@ async function cacheDeleteBlobs(ownerId, keys) {
 
 async function clearMediaCache() {
   revokeBlobUrls();
+  cleanedSnapKeys.clear();
+  const fs = nativeFs();
+  if (fs) {
+    await Promise.resolve(fs.rmdir({ path: 'fg-media', directory: 'DATA', recursive: true })).catch(() => { });
+  }
   const db = await openMediaCacheDb();
   if (!db) return;
   try {
     await new Promise(resolve => {
-      const tx = db.transaction(['meta', 'blobs'], 'readwrite');
+      const stores = ['meta', 'blobs', db.objectStoreNames.contains('outbox') ? 'outbox' : null].filter(Boolean);
+      const tx = db.transaction(stores, 'readwrite');
       tx.objectStore('meta').clear();
       tx.objectStore('blobs').clear();
+      if (stores.includes('outbox')) tx.objectStore('outbox').clear();
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     });
@@ -364,8 +455,84 @@ async function clearMediaCache() {
   }
 }
 
+async function outboxAdd(item) {
+  const db = await openMediaCacheDb();
+  if (!db || !db.objectStoreNames.contains('outbox')) {
+    db?.close();
+    return false;
+  }
+  try {
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('outbox', 'readwrite');
+      tx.objectStore('outbox').put(item);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    db.close();
+  }
+}
+
+async function outboxGetAll(ownerId) {
+  const db = await openMediaCacheDb();
+  if (!db || !db.objectStoreNames.contains('outbox')) {
+    db?.close();
+    return [];
+  }
+  try {
+    const rows = await new Promise((resolve, reject) => {
+      const req = db.transaction('outbox', 'readonly').objectStore('outbox').getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    });
+    return rows
+      .filter(r => !ownerId || r.ownerId === ownerId)
+      .sort((a, b) => (a.created_at || '').localeCompare(b.created_at || ''));
+  } catch {
+    return [];
+  } finally {
+    db.close();
+  }
+}
+
+async function outboxRemove(id) {
+  const db = await openMediaCacheDb();
+  if (!db || !db.objectStoreNames.contains('outbox')) {
+    db?.close();
+    return;
+  }
+  try {
+    await new Promise(resolve => {
+      const tx = db.transaction('outbox', 'readwrite');
+      tx.objectStore('outbox').delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch { } finally {
+    db.close();
+  }
+}
+
+function cleanupConsumedSnaps(msgs) {
+  if (!me || !Array.isArray(msgs) || !msgs.length) return;
+  const toRemove = [];
+  for (const m of msgs) {
+    if (m.sender_id === me.id && m.kind === 'snap' && m.consumed && m.file_key && !cleanedSnapKeys.has(m.file_key)) {
+      cleanedSnapKeys.add(m.file_key);
+      toRemove.push(m.file_key);
+    }
+  }
+  if (!toRemove.length) return;
+  Promise.resolve(sb.storage.from('photos').remove(toRemove)).catch(() => {
+    for (const k of toRemove) cleanedSnapKeys.delete(k);
+  });
+}
+
 async function cacheImageFromUrl(ownerId, storageKey, url) {
-  if (!ownerId || !storageKey || !url || url.startsWith('blob:') || typeof fetch !== 'function') return;
+  if (!ownerId || !storageKey || !url || isLocalMediaUrl(url) || typeof fetch !== 'function') return;
   try {
     const res = await fetch(url);
     if (!res.ok) return;
@@ -548,26 +715,41 @@ async function refreshChatList() {
     .filter(uid => uid !== me.id)
     .sort((a, b) => (names[a] || '').localeCompare(names[b] || ''));
 
+  const listCacheKey = `chatList:${me.id}:${family.id}`;
   let chats = [];
   let msgs = [];
-  if (peers.length) {
-    chats = await run(
-      sb.from('chats')
-        .select('id, family_id, chat_members(user_id, last_read_at)')
-        .eq('family_id', family.id)
-    );
-    const chatIds = chats.map(c => c.id);
-    if (chatIds.length) {
-      msgs = await run(
-        sb.from('messages')
-          .select('id, chat_id, sender_id, kind, body, file_key, view_once, max_views, view_count, opened_at, consumed, created_at')
-          .in('chat_id', chatIds)
-          .order('created_at', { ascending: false })
-          .limit(200)
+  try {
+    if (peers.length) {
+      chats = await run(
+        sb.from('chats')
+          .select('id, family_id, chat_members(user_id, last_read_at)')
+          .eq('family_id', family.id)
       );
+      const chatIds = chats.map(c => c.id);
+      if (chatIds.length) {
+        msgs = await run(
+          sb.from('messages')
+            .select('id, chat_id, sender_id, kind, body, file_key, view_once, max_views, view_count, opened_at, consumed, created_at')
+            .in('chat_id', chatIds)
+            .order('created_at', { ascending: false })
+            .limit(200)
+        );
+      }
     }
+  } catch (err) {
+    if (!isNetworkError(err)) throw err;
+    const cached = await cacheGetMeta(listCacheKey);
+    if (Array.isArray(cached?.peers)) {
+      chatPeersData.length = 0;
+      chatPeersData.push(...cached.peers);
+      renderChatList();
+      if (activeTab === 'chats') say('Offline — showing saved chats.');
+      return;
+    }
+    throw err;
   }
 
+  cleanupConsumedSnaps(msgs);
   const msgByChat = new Map();
   for (const m of msgs) {
     if (!msgByChat.has(m.chat_id)) msgByChat.set(m.chat_id, []);
@@ -599,6 +781,7 @@ async function refreshChatList() {
       hasUnopenedSnap
     });
   }
+  await cacheSetMeta(listCacheKey, { peers: chatPeersData, savedAt: Date.now() });
   renderChatList();
 }
 
@@ -662,8 +845,9 @@ function renderChatMessages() {
 
     const meta = document.createElement('div');
     meta.className = 'chat-meta';
-    meta.append(Object.assign(document.createElement('span'), { textContent: formatChatTime(m.created_at) }));
-    if (mine) {
+    const timeLabel = m._pending ? 'Pending (offline)' : formatChatTime(m.created_at);
+    meta.append(Object.assign(document.createElement('span'), { textContent: timeLabel }));
+    if (mine && !m._pending) {
       const delBtn = Object.assign(document.createElement('button'), {
         type: 'button',
         className: 'msg-del',
@@ -693,15 +877,35 @@ async function markChatRead(chatId) {
 async function loadChatMessages(chatId) {
   if (!chatId) return;
   const req = ++chatThreadReq;
-  const rows = await run(
-    sb.from('messages')
-      .select('id, chat_id, sender_id, kind, body, file_key, view_once, max_views, view_count, opened_at, consumed, created_at')
-      .eq('chat_id', chatId)
-      .order('created_at', { ascending: true })
-      .limit(100)
-  );
+  const msgCacheKey = `chatMsgs:${me.id}:${chatId}`;
+  let rows;
+  try {
+    rows = await run(
+      sb.from('messages')
+        .select('id, chat_id, sender_id, kind, body, file_key, view_once, max_views, view_count, opened_at, consumed, created_at')
+        .eq('chat_id', chatId)
+        .order('created_at', { ascending: true })
+        .limit(100)
+    );
+    await cacheSetMeta(msgCacheKey, { rows, savedAt: Date.now() });
+    cleanupConsumedSnaps(rows);
+  } catch (err) {
+    if (!isNetworkError(err)) throw err;
+    const cached = await cacheGetMeta(msgCacheKey);
+    rows = cached?.rows || [];
+    if (activeTab === 'chats') say('Offline — showing saved chat history.');
+  }
   if (req !== chatThreadReq || chatId !== activeChatId) return;
-  chatThreadMessages = rows;
+  const queued = (await outboxGetAll(me?.id)).filter(q => q.kind === 'text' && q.chatId === chatId).map(q => ({
+    id: q.id,
+    chat_id: chatId,
+    sender_id: me.id,
+    kind: 'text',
+    body: q.body,
+    created_at: q.created_at,
+    _pending: true
+  }));
+  chatThreadMessages = [...rows, ...queued];
   renderChatMessages();
 }
 
@@ -716,7 +920,18 @@ async function openDmWith(peerId) {
   const existing = chatPeersData.find(p => p.peerId === peerId);
   let chatId = existing?.chatId || null;
   if (!chatId) {
-    chatId = await run(sb.rpc('get_or_create_dm', { f: family.id, target_user: peerId }));
+    try {
+      chatId = await run(sb.rpc('get_or_create_dm', { f: family.id, target_user: peerId }));
+    } catch (err) {
+      if (isNetworkError(err)) {
+        activeChatId = null;
+        chatThreadMessages = [];
+        renderChatMessages();
+        say('Offline — connect to internet once to start a new chat with this member.');
+        return;
+      }
+      throw err;
+    }
     if (activeChatPeerId !== peerId) return;
     if (existing) existing.chatId = chatId;
   }
@@ -724,6 +939,25 @@ async function openDmWith(peerId) {
   await loadChatMessages(chatId);
   await markChatRead(chatId).catch(() => { });
   await refreshChatList().catch(() => { });
+}
+
+async function showLocalSnapIfPresent(msg) {
+  if (!msg?.file_key) return false;
+  const urls = await getCachedUrlsMap(me?.id, [msg.file_key]);
+  const localUrl = urls.get(msg.file_key);
+  if (!localUrl) return false;
+  clearSnapTimer();
+  activeSnapMsg = msg;
+  const img = Object.assign(document.createElement('img'), { src: localUrl, alt: 'Snap', draggable: false });
+  $('snapStage').replaceChildren(img);
+  $('snapMeta').textContent = msg.sender_id === me?.id ? 'Your Snap' : `Snap from ${names[msg.sender_id] || 'Member'}`;
+  $('snapTimer').textContent = 'Saved offline · Tap Close when done';
+  const dlg = $('snapDialog');
+  if (!dlg.open) {
+    if (typeof dlg.showModal === 'function') dlg.showModal();
+    else dlg.open = true;
+  }
+  return true;
 }
 
 async function openSnapViewer(msg) {
@@ -736,7 +970,16 @@ async function openSnapViewer(msg) {
     return;
   }
 
-  const res = await run(sb.rpc('open_snap', { msg_id: msg.id }));
+  const staticMax = msg.max_views ?? (msg.view_once ? 1 : null);
+  if (staticMax === null && isAppOffline() && await showLocalSnapIfPresent(msg)) return;
+
+  let res;
+  try {
+    res = await run(sb.rpc('open_snap', { msg_id: msg.id }));
+  } catch (err) {
+    if (staticMax === null && isNetworkError(err) && await showLocalSnapIfPresent(msg)) return;
+    throw err;
+  }
   const row = Array.isArray(res) ? res[0] : res;
   if (!row || row.consumed || !row.file_key) {
     msg.consumed = true;
@@ -769,14 +1012,19 @@ async function openSnapViewer(msg) {
   revokeSnapBlobUrl();
   let mediaSrc = signedUrl;
   let fetchedInMemory = false;
-  if (isLimitedRecipient && typeof fetch === 'function' && typeof URL?.createObjectURL === 'function') {
+  if ((isLimitedRecipient || effMax === null) && typeof fetch === 'function' && typeof URL?.createObjectURL === 'function') {
     try {
       const resp = await fetch(signedUrl);
       if (resp?.ok) {
         const blob = await resp.blob();
-        snapBlobUrl = URL.createObjectURL(blob);
-        mediaSrc = snapBlobUrl;
-        fetchedInMemory = true;
+        if (effMax === null && row.file_key) {
+          await cachePutBlob(me?.id, row.file_key, blob);
+          mediaSrc = getOrCreateBlobUrl(row.file_key, blob) || signedUrl;
+        } else {
+          snapBlobUrl = URL.createObjectURL(blob);
+          mediaSrc = snapBlobUrl;
+          fetchedInMemory = true;
+        }
       }
     } catch { }
   }
@@ -860,6 +1108,9 @@ async function sendDirectSnaps(file, peerIds, maxViews = 1) {
       await Promise.resolve(sb.storage.from('photos').remove([file_key])).catch(() => { });
       throw err;
     }
+    if (cleanMax === null) {
+      await cachePutBlob(me.id, file_key, prepared.mainBlob);
+    }
     sentCount++;
   }
 
@@ -868,6 +1119,48 @@ async function sendDirectSnaps(file, peerIds, maxViews = 1) {
     await loadChatMessages(activeChatId).catch(() => { });
   }
   return sentCount;
+}
+
+async function flushOutbox() {
+  if (outboxFlushing || !me || !family || (typeof navigator !== 'undefined' && navigator.onLine === false)) return;
+  const items = await outboxGetAll(me.id);
+  if (!items.length) return;
+  outboxFlushing = true;
+  let synced = 0;
+  try {
+    for (const item of items) {
+      if (item.familyId && item.familyId !== family.id) continue;
+      if (item.kind === 'text') {
+        const cid = item.chatId || await run(sb.rpc('get_or_create_dm', { f: family.id, target_user: item.peerId }));
+        await run(sb.from('messages').insert({ id: item.id, chat_id: cid, kind: 'text', body: item.body }));
+        await outboxRemove(item.id);
+        synced++;
+      } else if (item.kind === 'snap') {
+        const fileObj = typeof File === 'function'
+          ? new File([item.blob], 'snap.jpg', { type: 'image/jpeg', lastModified: Date.now() })
+          : Object.assign(item.blob, { name: 'snap.jpg', lastModified: Date.now() });
+        await sendDirectSnaps(fileObj, item.peerIds || [], item.maxViews ?? 1);
+        await outboxRemove(item.id);
+        synced++;
+      } else if (item.kind === 'photo') {
+        const fileObj = typeof File === 'function'
+          ? new File([item.blob], item.fileName || 'photo.jpg', { type: item.fileType || 'image/jpeg', lastModified: item.lastModified || Date.now() })
+          : Object.assign(item.blob, { name: item.fileName || 'photo.jpg', lastModified: item.lastModified || Date.now() });
+        await uploadFiles([fileObj], { visibility: item.visibility, chosen: item.chosen || [], album: item.album || null, caption: item.caption || null, fromOutbox: true });
+        await outboxRemove(item.id);
+        synced++;
+      }
+    }
+    if (synced) {
+      await refreshChatList().catch(() => { });
+      if (activeChatId) await loadChatMessages(activeChatId).catch(() => { });
+      say(`Synced ${synced} offline item(s).`);
+    }
+  } catch (err) {
+    if (!isNetworkError(err)) say(err?.message || 'Failed to sync offline item.', true);
+  } finally {
+    outboxFlushing = false;
+  }
 }
 
 function subscribeChatRealtime() {
@@ -916,7 +1209,7 @@ function showEmptyStateIfNeeded() {
 }
 
 function isNetworkError(err) {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  if (isAppOffline()) return true;
   const msg = String(err?.message || err || '');
   return /failed to fetch|networkerror|load failed|err_internet_disconnected|network request failed/i.test(msg);
 }
@@ -1580,6 +1873,7 @@ async function enterFamily(offlineBoot = null) {
   const albums = await refreshAlbums();
   await loadGallery(true);
   saveBootSnapshot(members, albums);
+  await flushOutbox().catch(() => { });
   await refreshPendingRequests().catch(() => { });
   await refreshChatList().catch(() => { });
   subscribeChatRealtime();
@@ -1844,14 +2138,13 @@ async function resolveGridUrls(photos) {
       ? p.thumb_key
       : (p.media_type === 'image' ? p.file_key : null)
   ));
-  const cachedBlobs = await cacheGetBlobsMap(me?.id, primaryKeys);
+  const cachedUrls = await getCachedUrlsMap(me?.id, primaryKeys);
   const urlMap = new Map();
   const missingPrimary = [];
 
   for (const key of new Set(primaryKeys.filter(Boolean))) {
-    const blob = cachedBlobs.get(key);
-    const blobUrl = blob ? getOrCreateBlobUrl(key, blob) : null;
-    if (blobUrl) urlMap.set(key, blobUrl);
+    const localUrl = cachedUrls.get(key);
+    if (localUrl) urlMap.set(key, localUrl);
     else missingPrimary.push(key);
   }
 
@@ -1869,12 +2162,11 @@ async function resolveGridUrls(photos) {
     .filter(p => p.media_type === 'image' && p.thumb_key && !urlMap.get(p.thumb_key))
     .map(p => p.file_key);
   if (fallbackKeys.length) {
-    const fbBlobs = await cacheGetBlobsMap(me?.id, fallbackKeys);
+    const fbUrls = await getCachedUrlsMap(me?.id, fallbackKeys);
     const missingFb = [];
     for (const key of new Set(fallbackKeys)) {
-      const blob = fbBlobs.get(key);
-      const blobUrl = blob ? getOrCreateBlobUrl(key, blob) : null;
-      if (blobUrl) urlMap.set(key, blobUrl);
+      const localUrl = fbUrls.get(key);
+      if (localUrl) urlMap.set(key, localUrl);
       else missingFb.push(key);
     }
     if (missingFb.length) {
@@ -1980,8 +2272,9 @@ function appendPhotoFigures(photos, urlMap) {
       : (photo.media_type === 'image' ? photo.file_key : null);
     const url = keyUsed ? urlMap.get(keyUsed) || null : null;
     if (url) {
-      thumbIssuedAt.set(photo.id, url.startsWith('blob:') ? Number.MAX_SAFE_INTEGER : issuedAt);
-      if (keyUsed === photo.file_key && !url.startsWith('blob:')) {
+      const isLocal = isLocalMediaUrl(url);
+      thumbIssuedAt.set(photo.id, isLocal ? Number.MAX_SAFE_INTEGER : issuedAt);
+      if (keyUsed === photo.file_key && !isLocal) {
         fullUrlCache.set(photo.file_key, { url, issuedAt });
       }
     }
@@ -1990,6 +2283,31 @@ function appendPhotoFigures(photos, urlMap) {
 
   $('photoCount').textContent = `${galleryPhotos.length} shown`;
   $('slideshowBtn').hidden = !galleryPhotos.length;
+}
+
+let precacheRunning = false;
+async function precacheFullImagesInBackground(photos) {
+  if (precacheRunning || isAppOffline() || !me || !Array.isArray(photos) || !photos.length) return;
+  const images = photos.filter(p => p.media_type === 'image' && p.file_key);
+  if (!images.length) return;
+  precacheRunning = true;
+  try {
+    const cached = await getCachedUrlsMap(me.id, images.map(p => p.file_key));
+    const missing = images.filter(p => !cached.has(p.file_key));
+    if (!missing.length) return;
+    const urlMap = await signKeysMap(missing.map(p => p.file_key));
+    let nextIdx = 0;
+    const workers = Array.from({ length: Math.min(2, missing.length) }, async () => {
+      while (nextIdx < missing.length && !isAppOffline()) {
+        const p = missing[nextIdx++];
+        const url = urlMap.get(p.file_key);
+        if (url) await cacheImageFromUrl(me.id, p.file_key, url);
+      }
+    });
+    await Promise.all(workers);
+  } catch { } finally {
+    precacheRunning = false;
+  }
 }
 
 async function checkForNewPhotos(albumFilter) {
@@ -2028,11 +2346,14 @@ async function loadGallery(reset, forceSync = false) {
         showEmptyStateIfNeeded();
       }
 
+      if (isAppOffline()) return;
+
       // Check only if something was added or removed before re-fetching full list
       try {
         const { latestId, totalCount } = await checkForNewPhotos(albumFilter);
         if (req !== galleryReq) return;
         if (totalCount === cached.totalCount && latestId === (cached.photos[0]?.id || null)) {
+          precacheFullImagesInBackground(cached.photos);
           return;
         }
       } catch {
@@ -2081,6 +2402,7 @@ async function loadGallery(reset, forceSync = false) {
 
   applyReactionsToState(fresh, reactions);
   appendPhotoFigures(fresh, urlMap);
+  precacheFullImagesInBackground(fresh);
 
   if (reset) {
     await cacheSetMeta(metaKey, { totalCount, photos, reactions, savedAt: Date.now() });
@@ -2089,16 +2411,14 @@ async function loadGallery(reset, forceSync = false) {
 
 async function getFullSignedUrl(photo, forceFresh = false) {
   if (!forceFresh && photo.media_type === 'image') {
-    const cachedBlobs = await cacheGetBlobsMap(me?.id, [photo.file_key]);
-    const blob = cachedBlobs.get(photo.file_key);
-    const blobUrl = blob ? getOrCreateBlobUrl(photo.file_key, blob) : null;
-    if (blobUrl) return blobUrl;
+    const urls = await getCachedUrlsMap(me?.id, [photo.file_key]);
+    const localUrl = urls.get(photo.file_key);
+    if (localUrl) return localUrl;
   }
   const cached = fullUrlCache.get(photo.file_key);
   if (!forceFresh && cached && Date.now() - cached.issuedAt < SIGNED_REFRESH_MS) {
     return cached.url;
   }
-  await sb.auth.getSession().catch(() => { });
   const { signedUrl } = await run(sb.storage.from('photos').createSignedUrl(photo.file_key, SIGNED_URL_TTL));
   if (signedUrl) {
     fullUrlCache.set(photo.file_key, { url: signedUrl, issuedAt: Date.now() });
@@ -2165,7 +2485,7 @@ async function openLightbox(photoId) {
   $('lbCaption').hidden = !photo.caption;
   updateLikeButton(photo.id);
 
-  $('lbStage').replaceChildren(makeUnavailableBox('Loading...'));
+  $('lbStage').replaceChildren();
   $('lbComments').replaceChildren();
 
   const mine = photo.owner_id === me.id;
@@ -2175,58 +2495,91 @@ async function openLightbox(photoId) {
     $('lbAlbumInput').value = photo.album || '';
     $('lbCaptionInput').value = photo.caption || '';
     $('lbVisibility').value = photo.visibility;
-    const selectedSet = new Set();
-    if (photo.visibility === 'selected') {
-      const shares = await run(sb.from('photo_shares').select('user_id').eq('photo_id', photo.id));
-      shares.forEach(s => selectedSet.add(s.user_id));
-    }
-    const otherCount = syncPeopleCheckboxes($('lbPeople'), selectedSet);
+    const otherCount = syncPeopleCheckboxes($('lbPeople'), new Set());
     const selOpt = $('lbVisibility').querySelector('option[value="selected"]');
     if (selOpt) selOpt.disabled = otherCount === 0;
     $('lbPeople').hidden = photo.visibility !== 'selected' || otherCount === 0;
+    if (photo.visibility === 'selected') {
+      run(sb.from('photo_shares').select('user_id').eq('photo_id', photo.id)).then(shares => {
+        if (activeLightboxIdx !== idx) return;
+        const selectedSet = new Set((shares || []).map(s => s.user_id));
+        syncPeopleCheckboxes($('lbPeople'), selectedSet);
+      }).catch(() => { });
+    }
   }
 
-  try {
-    const [fullUrl] = await Promise.all([getFullSignedUrl(photo), loadComments(photo)]);
-    if (activeLightboxIdx !== idx) return;
+  // Load comments in background so photo opens immediately without waiting on comments/offline errors
+  loadComments(photo).catch(() => { });
 
-    if (!fullUrl) {
+  const renderLightboxMedia = url => {
+    if (activeLightboxIdx !== idx) return;
+    if (!url) {
       $('lbStage').replaceChildren(makeUnavailableBox('Media unavailable'));
       return;
     }
-
     if (photo.media_type === 'video') {
       const video = Object.assign(document.createElement('video'), {
-        src: fullUrl,
+        src: url,
         controls: true,
         playsInline: true
       });
       $('lbStage').replaceChildren(video);
-    } else {
-      const img = Object.assign(document.createElement('img'), {
-        src: fullUrl,
-        alt: photo.caption || 'Family photo',
-        title: 'Click to open in new window'
-      });
-      let retriedLightbox = false;
-      img.addEventListener('error', async () => {
-        if (!retriedLightbox) {
-          retriedLightbox = true;
-          const fresh = await getFullSignedUrl(photo, true).catch(() => null);
-          if (fresh && activeLightboxIdx === idx) {
-            img.src = fresh;
-            return;
-          }
-        }
-        img.replaceWith(makeUnavailableBox('Media unavailable'));
-      });
-      img.addEventListener('click', () => {
-        if (!openPhotoWindow(img.src)) say('Allow popups for this site to open photos in a new window.', true);
-      });
-      $('lbStage').replaceChildren(img);
+      return;
     }
+    const existingImg = $('lbStage').querySelector('img');
+    if (existingImg) {
+      if (existingImg.src !== url) existingImg.src = url;
+      return;
+    }
+    const img = Object.assign(document.createElement('img'), {
+      src: url,
+      alt: photo.caption || 'Family photo',
+      title: 'Click to open in new window'
+    });
+    let retriedLightbox = false;
+    img.addEventListener('error', async () => {
+      if (!retriedLightbox) {
+        retriedLightbox = true;
+        const fresh = await getFullSignedUrl(photo, true).catch(() => null);
+        if (fresh && activeLightboxIdx === idx) {
+          img.src = fresh;
+          return;
+        }
+      }
+      img.replaceWith(makeUnavailableBox('Media unavailable'));
+    });
+    img.addEventListener('click', () => {
+      if (!openPhotoWindow(img.src)) say('Allow popups for this site to open photos in a new window.', true);
+    });
+    $('lbStage').replaceChildren(img);
+  };
+
+  // Show cached full photo or already-rendered grid thumbnail immediately (0ms perceived delay)
+  let renderedInstant = false;
+  if (photo.media_type === 'image') {
+    const cachedFull = (await getCachedUrlsMap(me?.id, [photo.file_key])).get(photo.file_key)
+      || fullUrlCache.get(photo.file_key)?.url;
+    if (activeLightboxIdx !== idx) return;
+    if (cachedFull) {
+      renderLightboxMedia(cachedFull);
+      return;
+    }
+    const thumbSrc = $('gallery').querySelector(`figure[data-id="${photo.id}"] img`)?.src;
+    if (thumbSrc) {
+      renderLightboxMedia(thumbSrc);
+      renderedInstant = true;
+    }
+  }
+  if (!renderedInstant) $('lbStage').replaceChildren(makeUnavailableBox('Loading...'));
+
+  try {
+    const fullUrl = await getFullSignedUrl(photo);
+    renderLightboxMedia(fullUrl);
   } catch (err) {
-    say(err?.message || 'Could not load photo details.', true);
+    if (!renderedInstant) {
+      $('lbStage').replaceChildren(makeUnavailableBox('Media unavailable'));
+      say(err?.message || 'Could not load photo.', true);
+    }
   }
 }
 
@@ -2423,6 +2776,36 @@ async function uploadFiles(files, opts = null) {
 
   const album = opts ? opts.album : ($('album').value.trim() || null);
   const caption = opts ? opts.caption : ($('caption').value.trim() || null);
+  const queueOfflineFiles = async list => {
+    for (const f of list) {
+      await outboxAdd({
+        id: uuid(),
+        kind: 'photo',
+        ownerId: me.id,
+        familyId: family.id,
+        visibility,
+        chosen,
+        album,
+        caption,
+        blob: f,
+        fileName: f.name || 'photo.jpg',
+        fileType: f.type || 'image/jpeg',
+        lastModified: f.lastModified || Date.now(),
+        created_at: new Date().toISOString()
+      });
+    }
+    $('upload').reset();
+    $('people').hidden = true;
+    clearPreviews();
+    closeUploadDialog();
+    say(`Offline — saved ${list.length} item(s) to upload queue. Will sync automatically when online.`);
+  };
+
+  if (!opts?.fromOutbox && typeof navigator !== 'undefined' && navigator.onLine === false) {
+    await queueOfflineFiles(files);
+    return;
+  }
+
   uploadCancelled = false;
   $('cancelUpload').hidden = false;
   $('cancelUpload').disabled = false;
@@ -2502,6 +2885,12 @@ async function uploadFiles(files, opts = null) {
     clearPreviews();
     if (!uploadCancelled) closeUploadDialog();
     say(uploadCancelled ? `Cancelled after uploading ${completed} item(s).` : 'Uploaded.');
+  } catch (err) {
+    if (!opts?.fromOutbox && !uploadedAny && isNetworkError(err)) {
+      await queueOfflineFiles(files);
+      return;
+    }
+    throw err;
   } finally {
     $('cancelUpload').hidden = true;
     if (uploadedAny) {
@@ -2675,6 +3064,7 @@ function bindEvents() {
 
   on($('more'), 'click', () => loadGallery(false));
   on($('refreshBtn'), 'click', async () => {
+    await flushOutbox().catch(() => { });
     await refreshAlbums().catch(() => { });
     await loadGallery(true, true);
   });
@@ -2715,20 +3105,56 @@ function bindEvents() {
   $('chatCamBtn').addEventListener('click', () => startCamera({ mode: 'snap', peerId: activeChatPeerId }).catch(err => say(err?.message || 'Could not open camera.', true)));
   $('chatSnapQuickBtn').addEventListener('click', () => startCamera({ mode: 'snap', peerId: activeChatPeerId }).catch(err => say(err?.message || 'Could not open camera.', true)));
   on($('chatForm'), 'submit', async () => {
-    if (!activeChatId) return;
+    if (!activeChatPeerId) return;
     const body = $('chatInput').value.trim();
     if (!body) return;
     $('chatInput').value = '';
     const msgId = uuid();
-    await run(sb.from('messages').insert({
-      id: msgId,
-      chat_id: activeChatId,
-      kind: 'text',
-      body
-    }));
-    await loadChatMessages(activeChatId);
-    await markChatRead(activeChatId).catch(() => { });
-    await refreshChatList().catch(() => { });
+    const queueText = async () => {
+      await outboxAdd({
+        id: msgId,
+        kind: 'text',
+        ownerId: me.id,
+        familyId: family.id,
+        chatId: activeChatId,
+        peerId: activeChatPeerId,
+        body,
+        created_at: new Date().toISOString()
+      });
+      chatThreadMessages.push({
+        id: msgId,
+        chat_id: activeChatId,
+        sender_id: me.id,
+        kind: 'text',
+        body,
+        created_at: new Date().toISOString(),
+        _pending: true
+      });
+      renderChatMessages();
+      say('Offline — message queued and will send when connected.');
+    };
+
+    if ((typeof navigator !== 'undefined' && navigator.onLine === false) || !activeChatId) {
+      await queueText();
+      return;
+    }
+    try {
+      await run(sb.from('messages').insert({
+        id: msgId,
+        chat_id: activeChatId,
+        kind: 'text',
+        body
+      }));
+      await loadChatMessages(activeChatId);
+      await markChatRead(activeChatId).catch(() => { });
+      await refreshChatList().catch(() => { });
+    } catch (err) {
+      if (isNetworkError(err)) {
+        await queueText();
+        return;
+      }
+      throw err;
+    }
   });
   $('snapClose').addEventListener('click', closeSnapViewer);
   $('snapDialog').addEventListener('click', e => { if (e.target === $('snapDialog')) closeSnapViewer(); });
@@ -2861,8 +3287,33 @@ function bindEvents() {
       const maxViews = camSnapMaxViews;
       const file = await exportCameraFile();
       closeCamera();
-      await sendDirectSnaps(file, chosen, maxViews);
-      say(chosen.length === 1 ? `Snap sent to ${names[chosen[0]] || 'member'}.` : `Snap sent to ${chosen.length} members.`);
+      const queueSnapOffline = async () => {
+        await outboxAdd({
+          id: uuid(),
+          kind: 'snap',
+          ownerId: me.id,
+          familyId: family.id,
+          peerIds: chosen,
+          maxViews,
+          blob: file,
+          created_at: new Date().toISOString()
+        });
+        say('Offline — Snap queued and will send automatically when back online.');
+      };
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        await queueSnapOffline();
+        return;
+      }
+      try {
+        await sendDirectSnaps(file, chosen, maxViews);
+        say(chosen.length === 1 ? `Snap sent to ${names[chosen[0]] || 'member'}.` : `Snap sent to ${chosen.length} members.`);
+      } catch (err) {
+        if (isNetworkError(err)) {
+          await queueSnapOffline();
+          return;
+        }
+        throw err;
+      }
       return;
     }
 
@@ -3128,7 +3579,7 @@ function bindEvents() {
       }
       if (!$('offlineView').hidden || (me && !$('app').hidden)) {
         say('');
-        start().catch(() => { });
+        flushOutbox().then(() => start()).catch(() => { });
       }
     });
     window.addEventListener('offline', () => {
@@ -3138,6 +3589,9 @@ function bindEvents() {
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && family && !$('app').hidden) {
+      if (!isAppOffline()) {
+        loadGallery(true).catch(() => { });
+      }
       refreshStaleUrls().catch(() => { });
       refreshChatList().catch(() => { });
     }
@@ -3153,7 +3607,28 @@ function bindEvents() {
 }
 
 function initPwa() {
-  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && typeof location !== 'undefined' && location.protocol?.startsWith('http')) {
+  if (typeof navigator !== 'undefined' && navigator.storage?.persist) {
+    navigator.storage.persist().catch(() => { });
+  }
+  const net = nativeNet();
+  if (net) {
+    Promise.resolve(net.getStatus?.()).then(st => {
+      if (st && typeof st.connected === 'boolean') capOnline = st.connected;
+    }).catch(() => { });
+    Promise.resolve(net.addListener?.('networkStatusChange', st => {
+      const wasOffline = capOnline === false;
+      capOnline = Boolean(st?.connected);
+      if (capOnline && wasOffline) {
+        if (!$('offlineView').hidden || (me && !$('app').hidden)) {
+          say('');
+          flushOutbox().then(() => start()).catch(() => { });
+        }
+      } else if (!capOnline && family && !$('app').hidden) {
+        say("You're offline — showing saved photos.");
+      }
+    })).catch(() => { });
+  }
+  if (!isNativeCap() && typeof navigator !== 'undefined' && 'serviceWorker' in navigator && typeof location !== 'undefined' && location.protocol?.startsWith('http')) {
     navigator.serviceWorker.register('./sw.js').catch(() => { });
   }
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {

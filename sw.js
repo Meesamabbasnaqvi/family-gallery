@@ -1,25 +1,20 @@
-const CACHE_NAME = 'family-gallery-shell-v10';
-const SUPABASE_CDN = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2';
+const CACHE_NAME = 'family-gallery-shell-v12';
 const SHELL_ASSETS = [
   './',
   './index.html',
-  './style.css?v=17',
-  './config.js?v=17',
-  './app.js?v=17',
+  './style.css?v=19',
+  './vendor/supabase.min.js?v=19',
+  './config.js?v=19',
+  './app.js?v=19',
   './manifest.webmanifest',
   './icons/icon-192.png',
   './icons/icon-512.png'
 ];
 
 self.addEventListener('install', event => {
-  event.waitUntil((async () => {
-    try {
-      const cache = await caches.open(CACHE_NAME);
-      await cache.addAll(SHELL_ASSETS).catch(() => { });
-      const cdnRes = await fetch(SUPABASE_CDN, { mode: 'cors' }).catch(() => null);
-      if (cdnRes && cdnRes.ok) await cache.put(SUPABASE_CDN, cdnRes);
-    } catch { }
-  })());
+  event.waitUntil(
+    caches.open(CACHE_NAME).then(cache => cache.addAll(SHELL_ASSETS)).catch(() => { })
+  );
   self.skipWaiting();
 });
 
@@ -83,11 +78,9 @@ self.addEventListener('fetch', event => {
     return;
   }
 
-  const isLocalGet = request.method === 'GET' && url.origin === self.location.origin;
-  const isSupabaseLib = request.method === 'GET' && url.href === SUPABASE_CDN;
-  if (!isLocalGet && !isSupabaseLib) return;
+  if (request.method !== 'GET' || url.origin !== self.location.origin) return;
 
-  // Network-first for app shell + Supabase client so updates apply online while keeping offline boot
+  // Network-first for app shell so updates apply online while keeping offline boot
   event.respondWith(
     fetch(request)
       .then(res => {

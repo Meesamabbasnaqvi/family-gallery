@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Family Gallery</string>
+    <string name="title_activity_main">Family Gallery</string>
+    <string name="package_name">com.familygallery.app</string>
+    <string name="custom_url_scheme">com.familygallery.app</string>
+</resources>
