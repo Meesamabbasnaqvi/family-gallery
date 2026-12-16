@@ -11,6 +11,34 @@ const cleanedSnapKeys = new Set();
 let outboxFlushing = false;
 let capOnline = null;
 
+const THEMES = {
+  indigo: { label: 'Gallery Indigo', meta: '#4f46e5' },
+  midnight: { label: 'Dark Studio', meta: '#0d1017' },
+  sunset: { label: 'Sunset Coral', meta: '#e04f33' },
+  ocean: { label: 'Ocean Sky', meta: '#0284c7' }
+};
+
+function applyTheme(themeId, persist = true) {
+  const id = Object.prototype.hasOwnProperty.call(THEMES, themeId) ? themeId : 'indigo';
+  if (typeof document !== 'undefined') {
+    if (document.documentElement?.dataset) document.documentElement.dataset.theme = id;
+    const meta = document.querySelector?.('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', THEMES[id].meta);
+  }
+  const label = $('themeActiveLabel');
+  if (label) label.textContent = THEMES[id].label;
+  const picker = $('themePicker');
+  if (picker?.querySelectorAll) {
+    picker.querySelectorAll('[data-theme]').forEach(btn => {
+      const active = btn.dataset.theme === id;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+  }
+  if (persist) storeSet('fg_theme', id);
+  return id;
+}
+
 const isNativeCap = () => Boolean(typeof window !== 'undefined' && window.Capacitor?.isNativePlatform?.());
 const nativeFs = () => (isNativeCap() ? window.Capacitor?.Plugins?.Filesystem || null : null);
 const nativeNet = () => (isNativeCap() ? window.Capacitor?.Plugins?.Network || null : null);
@@ -74,8 +102,13 @@ const VIDEO_EXT = { 'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime':
 const CAM_FILTERS = {
   none: 'none',
   warm: 'sepia(0.32) saturate(1.4) brightness(1.06)',
-  bw: 'grayscale(1) contrast(1.22)',
-  retro: 'contrast(1.08) sepia(0.22) hue-rotate(-8deg) saturate(1.18)'
+  vivid: 'saturate(1.65) contrast(1.12) brightness(1.04)',
+  cool: 'brightness(1.04) contrast(1.06) saturate(1.12) hue-rotate(18deg)',
+  rose: 'sepia(0.18) saturate(1.45) hue-rotate(-24deg) brightness(1.05)',
+  retro: 'contrast(1.08) sepia(0.22) hue-rotate(-8deg) saturate(1.18)',
+  fade: 'brightness(1.09) contrast(0.86) saturate(0.85) sepia(0.12)',
+  cinema: 'contrast(1.28) saturate(0.88) brightness(0.95) sepia(0.15)',
+  bw: 'grayscale(1) contrast(1.22)'
 };
 
 let sb;
@@ -600,6 +633,12 @@ function closeSnapViewer() {
   }
 }
 
+function setChatThreadOpen(open) {
+  const isOpen = Boolean(open);
+  $('chatsView').classList.toggle('in-thread', isOpen);
+  if (typeof document !== 'undefined') document.body?.classList?.toggle?.('in-chat-thread', isOpen);
+}
+
 function switchAppTab(tab, reload = true) {
   activeTab = tab === 'chats' ? 'chats' : 'gallery';
   const isChats = activeTab === 'chats';
@@ -607,6 +646,11 @@ function switchAppTab(tab, reload = true) {
   $('chatsTabBtn').classList.toggle('active', isChats);
   $('galleryView').hidden = isChats;
   $('chatsView').hidden = !isChats;
+  if (!isChats && typeof document !== 'undefined') {
+    document.body?.classList?.remove?.('in-chat-thread');
+  } else if (isChats && activeChatPeerId && $('chatsView').classList.contains('in-thread')) {
+    if (typeof document !== 'undefined') document.body?.classList?.add?.('in-chat-thread');
+  }
   if (isChats && reload && family && me) {
     refreshChatList().catch(err => say(err?.message || 'Failed to load chats.', true));
   }
@@ -633,7 +677,7 @@ function resetChatState() {
   $('chatActive').hidden = true;
   $('chatEmpty').hidden = false;
   $('chatEmpty').textContent = 'Select a family member to message or send a Snap.';
-  $('chatsView').classList.remove('in-thread');
+  setChatThreadOpen(false);
   $('chatBadge').hidden = true;
   $('chatBadge').textContent = '';
   switchAppTab('gallery', false);
@@ -674,7 +718,12 @@ function renderChatList() {
       type: 'button',
       className: `chat-item${peer.peerId === activeChatPeerId ? ' active' : ''}`
     });
-    const meta = document.createElement('span');
+    const avatar = Object.assign(document.createElement('span'), {
+      className: 'chat-avatar',
+      textContent: (peer.name || '?').trim().charAt(0).toUpperCase() || '?'
+    });
+    avatar.setAttribute('aria-hidden', 'true');
+    const meta = Object.assign(document.createElement('span'), { className: 'chat-item-body' });
     const strong = Object.assign(document.createElement('strong'), { textContent: peer.name });
     let previewText = 'Tap to chat or send a Snap';
     if (peer.lastMsg) {
@@ -693,8 +742,8 @@ function renderChatList() {
       }
     }
     const sub = Object.assign(document.createElement('small'), { textContent: previewText });
-    meta.append(strong, document.createElement('br'), sub);
-    btn.append(meta);
+    meta.append(strong, sub);
+    btn.append(avatar, meta);
 
     if (peer.unread > 0 || peer.hasUnopenedSnap) {
       btn.append(Object.assign(document.createElement('span'), {
@@ -912,10 +961,12 @@ async function loadChatMessages(chatId) {
 async function openDmWith(peerId) {
   if (!family || !me || !peerId) return;
   activeChatPeerId = peerId;
-  $('chatPeerName').textContent = names[peerId] || 'Member';
+  const peerDisplay = names[peerId] || 'Member';
+  $('chatPeerName').textContent = peerDisplay;
+  $('chatPeerAvatar').textContent = peerDisplay.trim().charAt(0).toUpperCase() || '?';
   $('chatEmpty').hidden = true;
   $('chatActive').hidden = false;
-  $('chatsView').classList.add('in-thread');
+  setChatThreadOpen(true);
 
   const existing = chatPeersData.find(p => p.peerId === peerId);
   let chatId = existing?.chatId || null;
@@ -1202,7 +1253,7 @@ function showEmptyStateIfNeeded() {
   if (!gallery.querySelector('figure') && $('more').hidden) {
     const empty = Object.assign(document.createElement('p'), {
       className: 'empty',
-      textContent: $('albumFilter').value ? 'No photos in this album yet.' : 'No photos yet. Upload the first one above.'
+      textContent: $('albumFilter')?.value ? 'No photos in this album yet.' : 'No photos yet. Upload the first one above.'
     });
     gallery.replaceChildren(empty);
   }
@@ -1664,6 +1715,7 @@ async function refreshPendingRequests() {
     $('pendingRequestsWrap').hidden = true;
     $('pendingRequestsList').replaceChildren();
     $('manageFamilySummary').textContent = 'Family members & settings';
+    $('menuBtn').classList.remove('has-pending');
     return;
   }
   const rows = (await run(sb.rpc('get_join_requests', { f: family.id }))) || [];
@@ -1697,6 +1749,7 @@ async function refreshPendingRequests() {
   $('manageFamilySummary').textContent = rows.length
     ? `Family members & settings (${rows.length} pending)`
     : 'Family members & settings';
+  $('menuBtn').classList.toggle('has-pending', rows.length > 0);
 }
 
 async function refreshMyPendingRequests() {
@@ -1792,14 +1845,15 @@ async function refreshAlbums(cachedAlbums = null) {
     albums = [...new Set(rows.map(r => r.album?.trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b));
   }
 
-  const current = $('albumFilter').value;
-  $('albumFilter').replaceChildren(new Option('All photos', ''));
+  const albumEl = $('albumFilter');
+  const current = albumEl ? albumEl.value : '';
+  if (albumEl) albumEl.replaceChildren(new Option('All photos', ''));
   $('albumList').replaceChildren();
   for (const a of albums) {
-    $('albumFilter').append(new Option(a, a));
+    if (albumEl) albumEl.append(new Option(a, a));
     $('albumList').append(Object.assign(document.createElement('option'), { value: a }));
   }
-  $('albumFilter').value = albums.includes(current) ? current : '';
+  if (albumEl) albumEl.value = albums.includes(current) ? current : '';
   return albums;
 }
 
@@ -1829,53 +1883,71 @@ function saveBootSnapshot(members, albums) {
   } catch { }
 }
 
-async function enterFamily(offlineBoot = null) {
+async function enterFamily(offlineBoot = null, silentCacheFirst = false, preserveUiState = false) {
   storeSet('fg_family_id', family.id);
   $('familyTitle').textContent = family.name;
   $('familyBadge').textContent = family.name;
   $('menuFamilySection').hidden = false;
   updateInviteDisplay();
 
-  let members = offlineBoot?.membersByFamily?.[family.id] || null;
+  const cachedSnap = offlineBoot || getBootSnapshot(me.id);
+  let members = cachedSnap?.membersByFamily?.[family.id] || [];
   let isOffline = Boolean(offlineBoot);
-  if (!isOffline) {
-    try {
-      members = await run(sb.from('members').select('user_id, profiles(name)').eq('family_id', family.id));
-    } catch (err) {
-      if (!isNetworkError(err)) throw err;
-      isOffline = true;
-      members = getBootSnapshot(me.id)?.membersByFamily?.[family.id] || [];
-    }
-  }
-  members = members || [];
+
+  // Render cached members & albums immediately so UI never blocks on network
   names = Object.fromEntries(members.map(m => [m.user_id, m.profiles?.name || 'Member']));
   renderMembersSection(members);
-
-  const otherCount = syncPeopleCheckboxes($('people'));
-  const selectedOpt = $('visibility').querySelector('option[value="selected"]');
-  if (selectedOpt) selectedOpt.disabled = otherCount === 0;
-  if (otherCount === 0 && $('visibility').value === 'selected') $('visibility').value = 'family';
-  $('people').hidden = $('visibility').value !== 'selected' || otherCount === 0;
-
-  const prevTab = activeTab;
-  resetChatState();
+  const syncMemberAudienceUI = () => {
+    const otherCount = syncPeopleCheckboxes($('people'));
+    const selectedOpt = $('visibility').querySelector('option[value="selected"]');
+    if (selectedOpt) selectedOpt.disabled = otherCount === 0;
+    if (otherCount === 0 && $('visibility').value === 'selected') $('visibility').value = 'family';
+    $('people').hidden = $('visibility').value !== 'selected' || otherCount === 0;
+  };
+  syncMemberAudienceUI();
 
   if (isOffline) {
-    const cachedAlbums = offlineBoot?.albumsByFamily?.[family.id]
-      || getBootSnapshot(me.id)?.albumsByFamily?.[family.id]
-      || [];
+    if (!preserveUiState) resetChatState();
+    const cachedAlbums = cachedSnap?.albumsByFamily?.[family.id] || [];
     await refreshAlbums(cachedAlbums);
     await loadGallery(true);
+    await refreshChatList().catch(() => { });
+    if (!silentCacheFirst) say("You're offline — showing saved photos. Connect to sync or message.");
+    return;
+  }
+
+  // Parallel fetch for members, albums, and gallery (replaces 3x sequential waterfall)
+  let freshMembers = null;
+  try {
+    const [memRes, albums] = await Promise.all([
+      run(sb.from('members').select('user_id, profiles(name)').eq('family_id', family.id)),
+      refreshAlbums(),
+      loadGallery(true)
+    ]);
+    freshMembers = memRes || [];
+    names = Object.fromEntries(freshMembers.map(m => [m.user_id, m.profiles?.name || 'Member']));
+    renderMembersSection(freshMembers);
+    syncMemberAudienceUI();
+    saveBootSnapshot(freshMembers, albums);
+  } catch (err) {
+    if (!isNetworkError(err)) throw err;
+    const prevTab = activeTab;
+    if (!preserveUiState) resetChatState();
+    await refreshAlbums(cachedSnap?.albumsByFamily?.[family.id] || []);
+    await loadGallery(true);
+    await refreshChatList().catch(() => { });
+    if (prevTab === 'chats') switchAppTab('chats', false);
     say("You're offline — showing saved photos. Connect to sync or message.");
     return;
   }
 
-  const albums = await refreshAlbums();
-  await loadGallery(true);
-  saveBootSnapshot(members, albums);
+  const prevTab = activeTab;
+  if (!preserveUiState) resetChatState();
   await flushOutbox().catch(() => { });
-  await refreshPendingRequests().catch(() => { });
-  await refreshChatList().catch(() => { });
+  await Promise.all([
+    refreshPendingRequests().catch(() => { }),
+    refreshChatList().catch(() => { })
+  ]);
   subscribeChatRealtime();
   if (prevTab === 'chats') switchAppTab('chats', false);
 
@@ -1896,11 +1968,79 @@ async function enterFamily(offlineBoot = null) {
   }
 }
 
+async function syncBootInBackground(seq) {
+  try {
+    const { session } = await run(sb.auth.getSession());
+    if (seq !== startSeq) return;
+    if (!session?.user) {
+      await start(null);
+      return;
+    }
+    me = session.user;
+    const [prof, fams] = await Promise.all([
+      run(sb.from('profiles').select('name').eq('id', me.id).maybeSingle()),
+      run(sb.from('families').select('id, name, invite_code, created_by').order('name'))
+    ]);
+    if (seq !== startSeq) return;
+    if (!prof) {
+      myProfile = null;
+      await start(session);
+      return;
+    }
+    myProfile = prof;
+    $('editProfileBtn').textContent = myProfile.name;
+    families = fams || [];
+    if (!families.length) {
+      await start(session);
+      return;
+    }
+    const prevFamilyId = family?.id || null;
+    const savedId = storeGet('fg_family_id');
+    family = families.find(f => f.id === savedId) || families[0];
+    $('familySelect').replaceChildren(...families.map(f => new Option(f.name, f.id)));
+    $('familySelect').value = family.id;
+    $('familySelect').hidden = families.length <= 1;
+    await enterFamily(null, false, family.id === prevFamilyId);
+  } catch (err) {
+    if (!isNetworkError(err)) say(err?.message || 'Background sync failed.', true);
+  }
+}
+
 async function start(sessionOverride) {
   const seq = ++startSeq;
   hideAllViews();
   closeLightbox();
   closeSlideshow();
+
+  // Instant Cache-First Boot: render saved home gallery immediately (~20ms) and sync silently
+  if (sessionOverride === undefined && !editingProfile && !storeGet('fg_pending_invite')) {
+    const lastUid = storeGet('fg_last_uid');
+    const cachedBoot = getBootSnapshot(lastUid);
+    if (cachedBoot?.profile && cachedBoot?.families?.length) {
+      me = { id: lastUid };
+      myProfile = cachedBoot.profile;
+      families = cachedBoot.families;
+      const savedId = storeGet('fg_family_id');
+      family = families.find(f => f.id === savedId) || cachedBoot.family || families[0];
+      $('menuBtn').hidden = false;
+      $('logout').hidden = false;
+      $('editProfileBtn').textContent = myProfile.name;
+      $('editProfileBtn').hidden = false;
+      $('switchFamilyBtn').hidden = false;
+      $('familySelect').replaceChildren(...families.map(f => new Option(f.name, f.id)));
+      $('familySelect').value = family.id;
+      $('familySelect').hidden = families.length <= 1;
+      $('app').hidden = false;
+
+      if (isAppOffline()) {
+        await enterFamily(cachedBoot);
+        return;
+      }
+      await enterFamily(cachedBoot, true);
+      syncBootInBackground(seq);
+      return;
+    }
+  }
 
   let session = sessionOverride;
   if (sessionOverride === undefined) {
@@ -2327,7 +2467,7 @@ async function loadGallery(reset, forceSync = false) {
   if (reset) resetGalleryState();
   if (forceSync) missingThumbs.clear();
   let req = ++galleryReq;
-  const albumFilter = $('albumFilter').value;
+  const albumFilter = $('albumFilter')?.value || '';
   const metaKey = `${me.id}:${family.id}:${albumFilter}`;
 
   if (reset && !forceSync) {
@@ -2444,21 +2584,64 @@ async function loadComments(photo) {
   );
   const list = $('lbComments');
   list.replaceChildren();
+  const countEl = $('lbCommentCount');
+  const syncCount = n => { if (countEl) countEl.textContent = n ? `${n}` : ''; };
+  syncCount(comments.length);
+  if (!comments.length) {
+    list.append(Object.assign(document.createElement('li'), {
+      className: 'comment-empty',
+      textContent: 'No comments yet — leave the first note!'
+    }));
+    return;
+  }
   for (const c of comments) {
-    const li = document.createElement('li');
-    const text = document.createElement('span');
-    text.textContent = `${names[c.user_id] || 'Family'}: ${c.body}`;
-    li.append(text);
+    const li = Object.assign(document.createElement('li'), { className: 'comment-item' });
+    const authorLabel = c.user_id === me.id ? 'You' : (names[c.user_id] || 'Family');
+    const avatar = Object.assign(document.createElement('span'), {
+      className: 'comment-avatar',
+      textContent: authorLabel.charAt(0).toUpperCase() || '?'
+    });
+    avatar.setAttribute('aria-hidden', 'true');
+    const content = Object.assign(document.createElement('div'), { className: 'comment-content' });
+    const meta = Object.assign(document.createElement('div'), { className: 'comment-meta' });
+    const authorEl = Object.assign(document.createElement('strong'), { textContent: authorLabel });
+    meta.append(authorEl);
+    if (c.created_at) {
+      meta.append(Object.assign(document.createElement('span'), {
+        className: 'comment-time',
+        textContent: formatChatTime(c.created_at)
+      }));
+    }
+    const bodyEl = Object.assign(document.createElement('p'), {
+      className: 'comment-body',
+      textContent: c.body
+    });
+    content.append(meta, bodyEl);
+    li.append(avatar, content);
     if (c.user_id === me.id || photo.owner_id === me.id) {
-      const del = Object.assign(document.createElement('button'), { type: 'button', className: 'plain danger', textContent: '×' });
+      const del = Object.assign(document.createElement('button'), {
+        type: 'button',
+        className: 'comment-del plain danger',
+        textContent: '×'
+      });
+      del.setAttribute('aria-label', 'Delete comment');
       on(del, 'click', async () => {
         await run(sb.from('photo_comments').delete().eq('id', c.id));
         li.remove();
+        const remaining = list.querySelectorAll('.comment-item').length;
+        syncCount(remaining);
+        if (!remaining) {
+          list.append(Object.assign(document.createElement('li'), {
+            className: 'comment-empty',
+            textContent: 'No comments yet — leave the first note!'
+          }));
+        }
       });
       li.append(del);
     }
     list.append(li);
   }
+  list.scrollTop = list.scrollHeight;
 }
 
 async function openLightbox(photoId) {
@@ -2487,6 +2670,7 @@ async function openLightbox(photoId) {
 
   $('lbStage').replaceChildren();
   $('lbComments').replaceChildren();
+  if ($('lbCommentCount')) $('lbCommentCount').textContent = '';
 
   const mine = photo.owner_id === me.id;
   $('lbEdit').hidden = !mine;
@@ -2988,6 +3172,19 @@ function bindEvents() {
     await start();
   });
 
+  $('themeQuickBtn')?.addEventListener('click', () => {
+    const keys = Object.keys(THEMES);
+    const cur = (typeof document !== 'undefined' && document.documentElement?.dataset?.theme) || storeGet('fg_theme') || 'indigo';
+    const next = keys[(keys.indexOf(cur) + 1) % keys.length];
+    applyTheme(next);
+  });
+
+  $('themePicker')?.addEventListener('click', e => {
+    const btn = e.target?.closest?.('[data-theme]');
+    if (!btn) return;
+    applyTheme(btn.dataset.theme);
+  });
+
   on($('switchFamilyBtn'), 'click', () => {
     setMenuOpen(false);
     hideAllViews();
@@ -3068,7 +3265,7 @@ function bindEvents() {
     await refreshAlbums().catch(() => { });
     await loadGallery(true, true);
   });
-  $('albumFilter').addEventListener('change', () => {
+  $('albumFilter')?.addEventListener('change', () => {
     loadGallery(true).catch(err => say(err?.message || 'Failed to filter gallery.', true));
   });
 
@@ -3083,7 +3280,7 @@ function bindEvents() {
   $('openUploadBtn').addEventListener('click', openUploadDialog);
   $('galleryTabBtn').addEventListener('click', () => switchAppTab('gallery'));
   $('chatsTabBtn').addEventListener('click', () => switchAppTab('chats'));
-  $('chatBackBtn').addEventListener('click', () => $('chatsView').classList.remove('in-thread'));
+  $('chatBackBtn').addEventListener('click', () => setChatThreadOpen(false));
   on($('chatDeleteBtn'), 'click', async () => {
     if (!activeChatId) return;
     const peerLabel = names[activeChatPeerId] || 'this member';
@@ -3098,7 +3295,7 @@ function bindEvents() {
     $('chatMessages').replaceChildren();
     $('chatActive').hidden = true;
     $('chatEmpty').hidden = false;
-    $('chatsView').classList.remove('in-thread');
+    setChatThreadOpen(false);
     await refreshChatList().catch(() => { });
     say('Chat deleted.');
   });
@@ -3646,6 +3843,7 @@ function initPwa() {
 }
 
 function init() {
+  applyTheme(storeGet('fg_theme') || (typeof document !== 'undefined' && document.documentElement?.dataset?.theme) || 'indigo', false);
   initPwa();
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('error', e => {

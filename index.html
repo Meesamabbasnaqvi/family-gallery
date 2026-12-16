@@ -4,14 +4,15 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#1f5c4a">
+  <meta name="theme-color" content="#4f46e5">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <title>Family gallery</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="apple-touch-icon" href="icons/icon-192.png">
   <link rel="icon" type="image/png" href="icons/icon-192.png">
-  <link rel="stylesheet" href="style.css?v=19">
+  <script>try{var t=localStorage.getItem('fg_theme')||'indigo';document.documentElement.dataset.theme=t;}catch(e){}</script>
+  <link rel="stylesheet" href="style.css?v=25">
 </head>
 
 <body>
@@ -20,11 +21,40 @@
       <h1>Family gallery</h1>
       <span id="familyBadge" class="muted"></span>
     </div>
-    <div class="menu-wrap">
-      <button id="menuBtn" type="button" class="plain menu-btn" aria-expanded="false" aria-controls="menuPanel"
-        aria-label="Open menu" hidden>&#9776;</button>
-      <div id="menuPanel" class="menu-panel card" hidden>
-        <div id="menuFamilySection" class="stack" hidden>
+    <div class="row header-actions">
+      <button id="themeQuickBtn" type="button" class="plain header-icon-btn" title="Switch color theme"
+        aria-label="Switch color theme">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"
+          stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="13.5" cy="6.5" r="1.5" fill="currentColor" stroke="none" />
+          <circle cx="17.5" cy="10.5" r="1.5" fill="currentColor" stroke="none" />
+          <circle cx="8.5" cy="7.5" r="1.5" fill="currentColor" stroke="none" />
+          <circle cx="6.5" cy="12.5" r="1.5" fill="currentColor" stroke="none" />
+          <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.9 0 1.6-.7 1.6-1.6 0-.4-.2-.8-.4-1.1-.3-.3-.4-.7-.4-1.1 0-.9.7-1.6 1.6-1.6H16c3.3 0 6-2.7 6-6 0-5.2-4.5-8.6-10-8.6Z" />
+        </svg>
+      </button>
+      <div class="menu-wrap">
+        <button id="menuBtn" type="button" class="plain menu-btn" aria-expanded="false" aria-controls="menuPanel"
+          aria-label="Open menu" hidden>&#9776;</button>
+        <div id="menuPanel" class="menu-panel card" hidden>
+          <div class="theme-section stack">
+            <div class="row between">
+              <strong class="theme-title">Theme</strong>
+              <span id="themeActiveLabel" class="muted">Gallery Indigo</span>
+            </div>
+            <div id="themePicker" class="theme-grid" role="group" aria-label="Color theme">
+              <button type="button" class="theme-chip active" data-theme="indigo"><span class="theme-dot"
+                  style="--dot:#4f46e5;--dot2:#ec4899"></span>Indigo</button>
+              <button type="button" class="theme-chip" data-theme="midnight"><span class="theme-dot"
+                  style="--dot:#0d1017;--dot2:#818cf8"></span>Dark</button>
+              <button type="button" class="theme-chip" data-theme="sunset"><span class="theme-dot"
+                  style="--dot:#e04f33;--dot2:#3730a3"></span>Sunset</button>
+              <button type="button" class="theme-chip" data-theme="ocean"><span class="theme-dot"
+                  style="--dot:#0284c7;--dot2:#6366f1"></span>Ocean</button>
+            </div>
+          </div>
+          <hr class="divider">
+          <div id="menuFamilySection" class="stack" hidden>
           <strong id="familyTitle"></strong>
           <div class="row">
             <button id="copyInvite" type="button" class="plain">Copy invite link</button>
@@ -47,10 +77,11 @@
           <button id="switchFamilyBtn" type="button" class="plain" hidden>+ Join or create family</button>
           <hr class="divider">
         </div>
-        <div class="row between">
-          <button id="editProfileBtn" type="button" class="plain" hidden></button>
-          <button id="installBtn" type="button" class="plain" hidden>Install app</button>
-          <button id="logout" type="button" class="plain danger" hidden>Log out</button>
+          <div class="row between">
+            <button id="editProfileBtn" type="button" class="plain" hidden></button>
+            <button id="installBtn" type="button" class="plain" hidden>Install app</button>
+            <button id="logout" type="button" class="plain danger" hidden>Log out</button>
+          </div>
         </div>
       </div>
     </div>
@@ -66,6 +97,10 @@
   </section>
 
   <form id="auth" class="card" hidden>
+    <div class="auth-hero">
+      <h2>Welcome home</h2>
+      <p class="muted">Private family photos, stories &amp; quick snaps.</p>
+    </div>
     <p id="inviteBanner" class="muted" hidden>You were invited to a family. Log in or create an account to join.</p>
     <input id="email" type="email" placeholder="Email" autocomplete="email" required>
     <input id="password" type="password" placeholder="Password (8+ characters)" minlength="8"
@@ -113,26 +148,44 @@
   </section>
 
   <main id="app" hidden>
-    <div class="view-tabs row">
-      <button id="galleryTabBtn" type="button" class="tab-btn active">Gallery</button>
-      <button id="chatsTabBtn" type="button" class="tab-btn">Chats <span id="chatBadge" class="pill-count" hidden></span></button>
-    </div>
+    <nav class="view-tabs row" aria-label="Primary navigation">
+      <button id="galleryTabBtn" type="button" class="tab-btn active">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"
+          stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="3" width="7" height="7" rx="1.5" />
+          <rect x="14" y="3" width="7" height="7" rx="1.5" />
+          <rect x="3" y="14" width="7" height="7" rx="1.5" />
+          <rect x="14" y="14" width="7" height="7" rx="1.5" />
+        </svg>
+        <span>Gallery</span>
+      </button>
+      <button id="chatsTabBtn" type="button" class="tab-btn">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"
+          stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 15a4 4 0 0 1-4 4H8l-5 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4z" />
+        </svg>
+        <span>Chats</span>
+        <span id="chatBadge" class="pill-count" hidden></span>
+      </button>
+      <button id="quickCameraBtn" type="button" class="tab-btn cam-tab" title="Take a snap or photo">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"
+          stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
+          <circle cx="12" cy="13" r="4" />
+        </svg>
+        <span>Camera</span>
+      </button>
+    </nav>
 
     <section id="galleryView">
       <div id="filters" class="filter-bar row between">
-        <div class="row">
-          <label class="row">Album:
-            <select id="albumFilter">
-              <option value="">All photos</option>
-            </select>
-          </label>
+        <div class="row filter-meta">
           <span id="photoCount" class="muted"></span>
         </div>
-        <div class="row">
-          <button id="refreshBtn" type="button" class="plain" title="Check for new photos">Refresh</button>
+        <div class="row filter-actions">
+          <button id="refreshBtn" type="button" class="plain" title="Check for new photos">Sync</button>
           <button id="slideshowBtn" type="button" class="plain" hidden>Slideshow</button>
-          <button id="openUploadBtn" type="button">+ Add memories</button>
-          <button id="quickCameraBtn" type="button" class="plain">Camera</button>
+          <button id="openUploadBtn" type="button" class="add-btn">+ Add</button>
         </div>
       </div>
 
@@ -142,9 +195,9 @@
 
     <section id="chatsView" class="chat-shell" hidden>
       <aside id="chatListPane" class="card chat-list-pane">
-        <div class="row between">
+        <div class="chat-list-head row between">
           <h2>Family chats</h2>
-          <button id="chatSnapQuickBtn" type="button" class="plain">Snap</button>
+          <button id="chatSnapQuickBtn" type="button" class="plain">New Snap</button>
         </div>
         <ul id="chatList" class="chat-list"></ul>
       </aside>
@@ -152,18 +205,20 @@
         <p id="chatEmpty" class="empty">Select a family member to message or send a Snap.</p>
         <div id="chatActive" class="chat-active" hidden>
           <div class="chat-head row between">
-            <div class="row">
-              <button id="chatBackBtn" type="button" class="plain mobile-only">&larr;</button>
+            <div class="row chat-head-peer">
+              <button id="chatBackBtn" type="button" class="plain mobile-only"
+                aria-label="Back to chats">&larr;</button>
+              <span id="chatPeerAvatar" class="chat-avatar chat-avatar-sm" aria-hidden="true"></span>
               <strong id="chatPeerName"></strong>
             </div>
-            <div class="row">
-              <button id="chatDeleteBtn" type="button" class="plain danger">Delete chat</button>
-              <button id="chatCamBtn" type="button">Send Snap</button>
+            <div class="row chat-head-actions">
+              <button id="chatDeleteBtn" type="button" class="plain danger" aria-label="Delete chat">Delete</button>
+              <button id="chatCamBtn" type="button" class="chat-snap-btn">Send Snap</button>
             </div>
           </div>
           <ul id="chatMessages" class="chat-messages"></ul>
           <form id="chatForm" class="row chat-compose">
-            <input id="chatInput" placeholder="Send a chat message..." maxlength="1000" required>
+            <input id="chatInput" placeholder="Message..." maxlength="1000" required>
             <button>Send</button>
           </form>
         </div>
@@ -216,9 +271,9 @@
     </div>
     <div id="lbStage" class="lb-stage"></div>
     <div class="lb-body">
-      <div class="row between">
+      <div class="row between lb-meta-bar">
         <div id="lbMeta" class="muted"></div>
-        <div class="row">
+        <div class="row lb-actions">
           <button id="lbLike" type="button" class="plain"></button>
           <button id="lbWindow" type="button" class="plain">New window</button>
           <button id="lbDownload" type="button" class="plain">Download</button>
@@ -245,9 +300,13 @@
         </form>
       </details>
       <div class="lb-comments">
+        <div class="lb-comments-head row between">
+          <strong class="lb-comments-title">Comments</strong>
+          <span id="lbCommentCount" class="muted"></span>
+        </div>
         <ul id="lbComments"></ul>
-        <form id="lbCommentForm" class="row">
-          <input id="lbCommentInput" placeholder="Write a comment..." maxlength="500" required>
+        <form id="lbCommentForm" class="row comment-compose">
+          <input id="lbCommentInput" placeholder="Add a comment..." maxlength="500" required>
           <button>Post</button>
         </form>
       </div>
@@ -267,7 +326,8 @@
         </div>
       </div>
       <div class="cam-right-tools">
-        <button id="camStickerToggle" type="button" class="cam-tool-btn" aria-label="Stickers" aria-expanded="false">😊</button>
+        <button id="camStickerToggle" type="button" class="cam-tool-btn" aria-label="Stickers"
+          aria-expanded="false">😊</button>
       </div>
       <div id="camStickerTray" class="cam-sticker-tray" hidden>
         <div class="row between">
@@ -305,11 +365,26 @@
           <button type="button" class="cam-filter-bubble" data-filter="warm">
             <span class="swatch swatch-warm"></span><span>Golden</span>
           </button>
-          <button type="button" class="cam-filter-bubble" data-filter="bw">
-            <span class="swatch swatch-bw"></span><span>Noir</span>
+          <button type="button" class="cam-filter-bubble" data-filter="vivid">
+            <span class="swatch swatch-vivid"></span><span>Vivid</span>
+          </button>
+          <button type="button" class="cam-filter-bubble" data-filter="cool">
+            <span class="swatch swatch-cool"></span><span>Arctic</span>
+          </button>
+          <button type="button" class="cam-filter-bubble" data-filter="rose">
+            <span class="swatch swatch-rose"></span><span>Ros&eacute;</span>
           </button>
           <button type="button" class="cam-filter-bubble" data-filter="retro">
             <span class="swatch swatch-retro"></span><span>Retro</span>
+          </button>
+          <button type="button" class="cam-filter-bubble" data-filter="fade">
+            <span class="swatch swatch-fade"></span><span>Soft Film</span>
+          </button>
+          <button type="button" class="cam-filter-bubble" data-filter="cinema">
+            <span class="swatch swatch-cinema"></span><span>Cinema</span>
+          </button>
+          <button type="button" class="cam-filter-bubble" data-filter="bw">
+            <span class="swatch swatch-bw"></span><span>Noir</span>
           </button>
         </div>
         <div id="camShutterBar" class="cam-shutter-bar">
@@ -394,9 +469,9 @@
     </div>
   </dialog>
 
-  <script src="vendor/supabase.min.js?v=19"></script>
-  <script src="config.js?v=19"></script>
-  <script src="app.js?v=19"></script>
+  <script src="vendor/supabase.min.js?v=25"></script>
+  <script src="config.js?v=25"></script>
+  <script src="app.js?v=25"></script>
 </body>
 
 </html>
