@@ -56,6 +56,21 @@ const missingThumbs = new Set();
 const retriedIds = new Set();
 const reactionState = new Map();
 
+let activeTab = 'gallery';
+let camMode = 'snap';
+let camSnapMaxViews = 1;
+let camTargetPeerId = null;
+let chatChannel = null;
+let activeChatId = null;
+let activeChatPeerId = null;
+let chatThreadReq = 0;
+let chatThreadMessages = [];
+const chatPeersData = [];
+let activeSnapMsg = null;
+let snapTimerInterval = null;
+let snapSecondsLeft = 0;
+let snapBlobUrl = null;
+
 const storeGet = key => { try { return localStorage.getItem(key); } catch { return null; } };
 const storeSet = (key, val) => { try { val ? localStorage.setItem(key, val) : localStorage.removeItem(key); } catch { } };
 
@@ -359,6 +374,520 @@ async function cacheImageFromUrl(ownerId, storageKey, url) {
   } catch { }
 }
 
+function unsubscribeChatRealtime() {
+  if (chatChannel && typeof sb?.removeChannel === 'function') {
+    Promise.resolve(sb.removeChannel(chatChannel)).catch(() => { });
+  }
+  chatChannel = null;
+}
+
+function clearSnapTimer() {
+  if (snapTimerInterval) {
+    clearInterval(snapTimerInterval);
+    snapTimerInterval = null;
+  }
+}
+
+function revokeSnapBlobUrl() {
+  if (snapBlobUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    URL.revokeObjectURL(snapBlobUrl);
+  }
+  snapBlobUrl = null;
+}
+
+function getSnapState(m) {
+  const mine = m.sender_id === me?.id;
+  const maxViews = m.max_views ?? (m.view_once ? 1 : null);
+  const views = m.view_count || 0;
+  const left = maxViews === null ? null : Math.max(0, maxViews - views);
+  const expired = Boolean(m.consumed || (!mine && maxViews !== null && views >= maxViews));
+  return { mine, maxViews, views, left, expired };
+}
+
+function closeSnapViewer() {
+  clearSnapTimer();
+  const closing = activeSnapMsg;
+  activeSnapMsg = null;
+  const dlg = $('snapDialog');
+  $('snapStage').replaceChildren();
+  revokeSnapBlobUrl();
+  $('snapMeta').textContent = '';
+  $('snapTimer').textContent = '';
+  if (dlg.open && typeof dlg.close === 'function') dlg.close();
+  else dlg.open = false;
+
+  if (closing && closing.sender_id !== me?.id) {
+    const st = getSnapState(closing);
+    if (st.maxViews !== null && st.views >= st.maxViews && !closing.consumed) {
+      closing.consumed = true;
+      renderChatMessages();
+      Promise.resolve(sb.rpc('consume_snap', { msg_id: closing.id }))
+        .then(() => refreshChatList())
+        .catch(() => { });
+      return;
+    }
+    renderChatMessages();
+    refreshChatList().catch(() => { });
+  } else if (closing) {
+    renderChatMessages();
+  }
+}
+
+function switchAppTab(tab, reload = true) {
+  activeTab = tab === 'chats' ? 'chats' : 'gallery';
+  const isChats = activeTab === 'chats';
+  $('galleryTabBtn').classList.toggle('active', !isChats);
+  $('chatsTabBtn').classList.toggle('active', isChats);
+  $('galleryView').hidden = isChats;
+  $('chatsView').hidden = !isChats;
+  if (isChats && reload && family && me) {
+    refreshChatList().catch(err => say(err?.message || 'Failed to load chats.', true));
+  }
+}
+
+function resetChatState() {
+  unsubscribeChatRealtime();
+  clearSnapTimer();
+  revokeSnapBlobUrl();
+  activeSnapMsg = null;
+  const snapDlg = $('snapDialog');
+  if (snapDlg.open) {
+    $('snapStage').replaceChildren();
+    if (typeof snapDlg.close === 'function') snapDlg.close();
+    else snapDlg.open = false;
+  }
+  chatThreadReq++;
+  activeChatId = null;
+  activeChatPeerId = null;
+  chatThreadMessages = [];
+  chatPeersData.length = 0;
+  $('chatList').replaceChildren();
+  $('chatMessages').replaceChildren();
+  $('chatActive').hidden = true;
+  $('chatEmpty').hidden = false;
+  $('chatEmpty').textContent = 'Select a family member to message or send a Snap.';
+  $('chatsView').classList.remove('in-thread');
+  $('chatBadge').hidden = true;
+  $('chatBadge').textContent = '';
+  switchAppTab('gallery', false);
+}
+
+function formatChatTime(iso) {
+  if (!iso) return '';
+  try {
+    return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return '';
+  }
+}
+
+function updateChatBadge() {
+  const total = chatPeersData.reduce((sum, item) => sum + (item.unread || 0), 0);
+  $('chatBadge').hidden = total === 0;
+  $('chatBadge').textContent = total > 99 ? '99+' : (total > 0 ? String(total) : '');
+}
+
+function renderChatList() {
+  const list = $('chatList');
+  list.replaceChildren();
+  if (!chatPeersData.length) {
+    const li = Object.assign(document.createElement('li'), {
+      className: 'muted',
+      textContent: 'No other family members yet.'
+    });
+    list.append(li);
+    $('chatEmpty').textContent = 'Invite a family member to start chatting or sending Snaps.';
+    updateChatBadge();
+    return;
+  }
+
+  for (const peer of chatPeersData) {
+    const li = document.createElement('li');
+    const btn = Object.assign(document.createElement('button'), {
+      type: 'button',
+      className: `chat-item${peer.peerId === activeChatPeerId ? ' active' : ''}`
+    });
+    const meta = document.createElement('span');
+    const strong = Object.assign(document.createElement('strong'), { textContent: peer.name });
+    let previewText = 'Tap to chat or send a Snap';
+    if (peer.lastMsg) {
+      if (peer.lastMsg.kind === 'snap') {
+        const st = getSnapState(peer.lastMsg);
+        if (st.expired) previewText = 'Snap expired';
+        else if (st.mine) {
+          previewText = (st.maxViews === 2 && st.views === 1)
+            ? 'Opened (1 replay left)'
+            : (peer.lastMsg.opened_at ? 'Opened Snap' : 'Delivered Snap');
+        } else if (st.views === 0) previewText = 'New Snap · Tap to open';
+        else if (st.left !== null) previewText = `Replay Snap (${st.left} left)`;
+        else previewText = 'Opened Snap';
+      } else {
+        previewText = (peer.lastMsg.sender_id === me.id ? 'You: ' : '') + (peer.lastMsg.body || '');
+      }
+    }
+    const sub = Object.assign(document.createElement('small'), { textContent: previewText });
+    meta.append(strong, document.createElement('br'), sub);
+    btn.append(meta);
+
+    if (peer.unread > 0 || peer.hasUnopenedSnap) {
+      btn.append(Object.assign(document.createElement('span'), {
+        className: 'chat-dot',
+        title: peer.hasUnopenedSnap ? 'New Snap' : `${peer.unread} unread`
+      }));
+    }
+    on(btn, 'click', () => openDmWith(peer.peerId));
+    li.append(btn);
+    list.append(li);
+  }
+  updateChatBadge();
+}
+
+async function refreshChatList() {
+  if (!family || !me) return;
+  const peers = Object.keys(names)
+    .filter(uid => uid !== me.id)
+    .sort((a, b) => (names[a] || '').localeCompare(names[b] || ''));
+
+  let chats = [];
+  let msgs = [];
+  if (peers.length) {
+    chats = await run(
+      sb.from('chats')
+        .select('id, family_id, chat_members(user_id, last_read_at)')
+        .eq('family_id', family.id)
+    );
+    const chatIds = chats.map(c => c.id);
+    if (chatIds.length) {
+      msgs = await run(
+        sb.from('messages')
+          .select('id, chat_id, sender_id, kind, body, file_key, view_once, max_views, view_count, opened_at, consumed, created_at')
+          .in('chat_id', chatIds)
+          .order('created_at', { ascending: false })
+          .limit(200)
+      );
+    }
+  }
+
+  const msgByChat = new Map();
+  for (const m of msgs) {
+    if (!msgByChat.has(m.chat_id)) msgByChat.set(m.chat_id, []);
+    msgByChat.get(m.chat_id).push(m);
+  }
+
+  chatPeersData.length = 0;
+  for (const peerId of peers) {
+    const chat = chats.find(c => {
+      const members = c.chat_members || [];
+      return members.some(m => m.user_id === me.id) && members.some(m => m.user_id === peerId);
+    });
+    const chatMsgs = chat ? (msgByChat.get(chat.id) || []) : [];
+    const myMem = chat?.chat_members?.find(m => m.user_id === me.id);
+    const lastReadMs = myMem?.last_read_at ? new Date(myMem.last_read_at).getTime() : 0;
+    let unread = 0;
+    let hasUnopenedSnap = false;
+    for (const m of chatMsgs) {
+      if (m.sender_id === me.id) continue;
+      if (new Date(m.created_at).getTime() > lastReadMs) unread++;
+      if (m.kind === 'snap' && !m.opened_at && !m.consumed) hasUnopenedSnap = true;
+    }
+    chatPeersData.push({
+      peerId,
+      name: names[peerId] || 'Member',
+      chatId: chat?.id || null,
+      lastMsg: chatMsgs[0] || null,
+      unread,
+      hasUnopenedSnap
+    });
+  }
+  renderChatList();
+}
+
+async function deleteChatMessage(msg) {
+  if (!msg || msg.sender_id !== me?.id) return;
+  await run(sb.from('messages').delete().eq('id', msg.id));
+  if (msg.kind === 'snap' && msg.file_key) {
+    await Promise.resolve(sb.storage.from('photos').remove([msg.file_key])).catch(() => { });
+  }
+  chatThreadMessages = chatThreadMessages.filter(x => x.id !== msg.id);
+  renderChatMessages();
+  await refreshChatList().catch(() => { });
+}
+
+function renderChatMessages() {
+  const list = $('chatMessages');
+  list.replaceChildren();
+  if (!chatThreadMessages.length) {
+    list.append(Object.assign(document.createElement('li'), {
+      className: 'empty',
+      textContent: 'Say hi or tap Send Snap!'
+    }));
+    return;
+  }
+
+  for (const m of chatThreadMessages) {
+    const mine = m.sender_id === me?.id;
+    const li = document.createElement('li');
+    li.className = `chat-msg ${mine ? 'mine' : 'theirs'}`;
+
+    if (m.kind === 'snap') {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      const st = getSnapState(m);
+      const unopened = !mine && st.views === 0 && !st.expired;
+      btn.className = `snap-btn${st.expired ? ' consumed' : ''}${unopened ? ' unopened' : ''}`;
+      let label = '';
+      if (st.expired) {
+        label = mine ? 'Snap opened & expired' : 'Snap expired';
+        btn.disabled = true;
+      } else if (unopened) {
+        label = `New Snap${st.maxViews === 1 ? ' (View once)' : st.maxViews ? ` (${st.maxViews} views)` : ''} · Tap to view`;
+      } else if (!mine && st.left !== null) {
+        label = `Replay Snap (${st.left} left)`;
+      } else if (mine) {
+        label = (st.maxViews === 2 && st.views === 1)
+          ? 'Opened · 1 replay left'
+          : `${m.opened_at ? 'Opened' : 'Delivered'} Snap${st.maxViews === 1 ? ' (View once)' : st.maxViews ? ` (${st.maxViews}x)` : ''}`;
+      } else {
+        label = 'Opened Snap · Tap to view';
+      }
+      btn.textContent = label;
+      if (!st.expired) {
+        on(btn, 'click', () => openSnapViewer(m));
+      }
+      li.append(btn);
+    } else {
+      const text = Object.assign(document.createElement('div'), { textContent: m.body || '' });
+      li.append(text);
+    }
+
+    const meta = document.createElement('div');
+    meta.className = 'chat-meta';
+    meta.append(Object.assign(document.createElement('span'), { textContent: formatChatTime(m.created_at) }));
+    if (mine) {
+      const delBtn = Object.assign(document.createElement('button'), {
+        type: 'button',
+        className: 'msg-del',
+        textContent: 'Delete'
+      });
+      on(delBtn, 'click', () => deleteChatMessage(m));
+      meta.append(delBtn);
+    }
+    li.append(meta);
+    list.append(li);
+  }
+  list.scrollTop = list.scrollHeight;
+}
+
+async function markChatRead(chatId) {
+  if (!chatId || !me) return;
+  const latestMs = chatThreadMessages.reduce((max, m) => Math.max(max, new Date(m.created_at).getTime() || 0), 0);
+  const readIso = new Date(Math.max(Date.now(), latestMs)).toISOString();
+  await run(
+    sb.from('chat_members')
+      .update({ last_read_at: readIso })
+      .eq('chat_id', chatId)
+      .eq('user_id', me.id)
+  );
+}
+
+async function loadChatMessages(chatId) {
+  if (!chatId) return;
+  const req = ++chatThreadReq;
+  const rows = await run(
+    sb.from('messages')
+      .select('id, chat_id, sender_id, kind, body, file_key, view_once, max_views, view_count, opened_at, consumed, created_at')
+      .eq('chat_id', chatId)
+      .order('created_at', { ascending: true })
+      .limit(100)
+  );
+  if (req !== chatThreadReq || chatId !== activeChatId) return;
+  chatThreadMessages = rows;
+  renderChatMessages();
+}
+
+async function openDmWith(peerId) {
+  if (!family || !me || !peerId) return;
+  activeChatPeerId = peerId;
+  $('chatPeerName').textContent = names[peerId] || 'Member';
+  $('chatEmpty').hidden = true;
+  $('chatActive').hidden = false;
+  $('chatsView').classList.add('in-thread');
+
+  const existing = chatPeersData.find(p => p.peerId === peerId);
+  let chatId = existing?.chatId || null;
+  if (!chatId) {
+    chatId = await run(sb.rpc('get_or_create_dm', { f: family.id, target_user: peerId }));
+    if (activeChatPeerId !== peerId) return;
+    if (existing) existing.chatId = chatId;
+  }
+  activeChatId = chatId;
+  await loadChatMessages(chatId);
+  await markChatRead(chatId).catch(() => { });
+  await refreshChatList().catch(() => { });
+}
+
+async function openSnapViewer(msg) {
+  if (!msg || getSnapState(msg).expired) {
+    if (msg) {
+      msg.consumed = true;
+      renderChatMessages();
+    }
+    say('This Snap has expired.', true);
+    return;
+  }
+
+  const res = await run(sb.rpc('open_snap', { msg_id: msg.id }));
+  const row = Array.isArray(res) ? res[0] : res;
+  if (!row || row.consumed || !row.file_key) {
+    msg.consumed = true;
+    msg.opened_at = msg.opened_at || row?.opened_at || new Date().toISOString();
+    renderChatMessages();
+    await refreshChatList().catch(() => { });
+    say('This Snap has expired.', true);
+    return;
+  }
+  msg.opened_at = row.opened_at || msg.opened_at || new Date().toISOString();
+  if (row.max_views !== undefined) msg.max_views = row.max_views;
+  if (row.view_count !== undefined) msg.view_count = row.view_count;
+
+  const effMax = row.max_views ?? (row.view_once ? 1 : null);
+  const curViews = row.view_count ?? msg.view_count ?? 1;
+  const isLimitedRecipient = Boolean(msg.sender_id !== me?.id && effMax !== null);
+  const isFinalView = Boolean(isLimitedRecipient && curViews >= effMax);
+
+  let signedUrl;
+  try {
+    ({ signedUrl } = await run(sb.storage.from('photos').createSignedUrl(row.file_key, isLimitedRecipient ? 20 : 120)));
+  } catch (err) {
+    if (/not found/i.test(String(err?.message || ''))) {
+      throw new Error('Snap unavailable (make sure storage.sql is updated in Supabase SQL Editor).');
+    }
+    throw err;
+  }
+  if (!signedUrl) throw new Error('Snap media is unavailable.');
+
+  revokeSnapBlobUrl();
+  let mediaSrc = signedUrl;
+  let fetchedInMemory = false;
+  if (isLimitedRecipient && typeof fetch === 'function' && typeof URL?.createObjectURL === 'function') {
+    try {
+      const resp = await fetch(signedUrl);
+      if (resp?.ok) {
+        const blob = await resp.blob();
+        snapBlobUrl = URL.createObjectURL(blob);
+        mediaSrc = snapBlobUrl;
+        fetchedInMemory = true;
+      }
+    } catch { }
+  }
+
+  clearSnapTimer();
+  activeSnapMsg = msg;
+  const img = Object.assign(document.createElement('img'), {
+    src: mediaSrc,
+    alt: 'Snap',
+    draggable: false
+  });
+  img.addEventListener('contextmenu', e => e.preventDefault());
+  $('snapStage').replaceChildren(img);
+  $('snapMeta').textContent = msg.sender_id === me?.id
+    ? 'Your Snap'
+    : `Snap from ${names[msg.sender_id] || 'Member'}`;
+
+  if (isLimitedRecipient) {
+    if (isFinalView) {
+      if (fetchedInMemory) {
+        msg.consumed = true;
+        renderChatMessages();
+        await Promise.resolve(sb.rpc('consume_snap', { msg_id: msg.id })).catch(() => { });
+      } else {
+        img.addEventListener('load', () => {
+          if (msg.consumed) return;
+          msg.consumed = true;
+          renderChatMessages();
+          Promise.resolve(sb.rpc('consume_snap', { msg_id: msg.id })).then(() => refreshChatList()).catch(() => { });
+        }, { once: true });
+      }
+    } else {
+      renderChatMessages();
+    }
+    snapSecondsLeft = 8;
+    const prefix = effMax === 1 ? 'View once' : `View ${curViews} of ${effMax}`;
+    $('snapTimer').textContent = `${prefix} · ${snapSecondsLeft}s`;
+    snapTimerInterval = setInterval(() => {
+      snapSecondsLeft--;
+      if (snapSecondsLeft <= 0) {
+        closeSnapViewer();
+      } else {
+        $('snapTimer').textContent = `${prefix} · ${snapSecondsLeft}s`;
+      }
+    }, 1000);
+  } else {
+    $('snapTimer').textContent = 'Tap Close when done';
+  }
+
+  const dlg = $('snapDialog');
+  if (!dlg.open) {
+    if (typeof dlg.showModal === 'function') dlg.showModal();
+    else dlg.open = true;
+  }
+  if (activeChatId) await markChatRead(activeChatId).catch(() => { });
+  await refreshChatList().catch(() => { });
+}
+
+async function sendDirectSnaps(file, peerIds, maxViews = 1) {
+  if (!file) throw new Error('No photo to send.');
+  if (!peerIds.length) throw new Error('Choose at least one family member.');
+  const prepared = await prepareMedia(file);
+  const cleanMax = maxViews === 1 || maxViews === 2 ? maxViews : null;
+  let sentCount = 0;
+
+  for (const peerId of peerIds) {
+    const chatId = await run(sb.rpc('get_or_create_dm', { f: family.id, target_user: peerId }));
+    const msgId = uuid();
+    const file_key = `${me.id}/snaps/${chatId}/${msgId}.jpg`;
+    await run(sb.storage.from('photos').upload(file_key, prepared.mainBlob, { contentType: prepared.contentType }));
+    try {
+      await run(sb.from('messages').insert({
+        id: msgId,
+        chat_id: chatId,
+        kind: 'snap',
+        file_key,
+        view_once: cleanMax === 1,
+        max_views: cleanMax
+      }));
+    } catch (err) {
+      await Promise.resolve(sb.storage.from('photos').remove([file_key])).catch(() => { });
+      throw err;
+    }
+    sentCount++;
+  }
+
+  await refreshChatList().catch(() => { });
+  if (activeChatId && peerIds.includes(activeChatPeerId)) {
+    await loadChatMessages(activeChatId).catch(() => { });
+  }
+  return sentCount;
+}
+
+function subscribeChatRealtime() {
+  unsubscribeChatRealtime();
+  if (!family || !me || typeof sb?.channel !== 'function') return;
+  chatChannel = sb.channel(`fg-chat-${family.id}`)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'messages' }, async payload => {
+      const row = payload.new || payload.old;
+      if (!row) return;
+      if (activeChatId && row.chat_id === activeChatId) {
+        await loadChatMessages(activeChatId).catch(() => { });
+        if (activeTab === 'chats' && payload.new?.sender_id && payload.new.sender_id !== me?.id) {
+          await markChatRead(activeChatId).catch(() => { });
+        }
+      }
+      await refreshChatList().catch(() => { });
+    })
+    .subscribe();
+}
+
 function resetGalleryState() {
   galleryReq++;
   shown = 0;
@@ -386,8 +915,20 @@ function showEmptyStateIfNeeded() {
   }
 }
 
+function isNetworkError(err) {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  const msg = String(err?.message || err || '');
+  return /failed to fetch|networkerror|load failed|err_internet_disconnected|network request failed/i.test(msg);
+}
+
 function hideAllViews() {
-  $('auth').hidden = $('recovery').hidden = $('profile').hidden = $('setup').hidden = $('app').hidden = true;
+  $('auth').hidden = $('recovery').hidden = $('profile').hidden = $('setup').hidden = $('app').hidden = $('offlineView').hidden = true;
+}
+
+function showOfflineScreen(bodyText = 'Connect to the internet to sign in or load new photos.') {
+  hideAllViews();
+  $('offlineBody').textContent = bodyText;
+  $('offlineView').hidden = false;
 }
 
 function setMenuOpen(open) {
@@ -633,11 +1174,55 @@ async function exportCameraFile() {
 }
 
 function syncCamAudienceChips() {
+  if (camMode === 'snap') return;
   const vis = $('camVisibility').value;
   $('camAudiencePrivate').classList.toggle('active', vis === 'private');
   $('camAudienceFamily').classList.toggle('active', vis === 'family');
   if (vis !== 'selected') {
     for (const box of $('camPeople').querySelectorAll('input')) box.checked = false;
+  }
+}
+
+function setCamSnapMaxViews(limit) {
+  camSnapMaxViews = limit === 2 ? 2 : (limit === 0 || limit === null ? null : 1);
+  $('camSnapOnce').classList.toggle('active', camSnapMaxViews === 1);
+  $('camSnapReplay').classList.toggle('active', camSnapMaxViews === 2);
+  $('camSnapKeep').classList.toggle('active', camSnapMaxViews === null);
+}
+
+function syncSnapAllChip() {
+  const boxes = [...$('camPeople').querySelectorAll('input')];
+  const allSelected = boxes.length > 0 && boxes.every(b => b.checked);
+  $('camSnapAll').classList.toggle('active', allSelected);
+}
+
+function setCamMode(mode) {
+  const otherCount = Object.keys(names).filter(id => id !== me?.id).length;
+  camMode = mode === 'gallery' ? 'gallery' : 'snap';
+  const isSnap = camMode === 'snap';
+  $('camModeSnap').classList.toggle('active', isSnap);
+  $('camModeGallery').classList.toggle('active', !isSnap);
+  $('camSnapRules').hidden = !isSnap;
+  $('camSnapPills').hidden = !isSnap || otherCount === 0;
+  $('camGalleryPills').hidden = isSnap;
+  $('camSendLabel').textContent = isSnap ? 'Send Snap to:' : 'Who can see this?';
+  $('camQueue').hidden = isSnap;
+  $('camMsg').hidden = true;
+
+  const currentChecked = new Set([...$('camPeople').querySelectorAll('input:checked')].map(b => b.value));
+  const selected = (isSnap && camTargetPeerId) ? new Set([camTargetPeerId]) : currentChecked;
+  syncPeopleCheckboxes($('camPeople'), selected, true);
+  $('camPeople').hidden = otherCount === 0;
+
+  if (isSnap) {
+    syncSnapAllChip();
+    if (!otherCount) {
+      $('camMsg').textContent = 'Invite another family member to send Snaps, or switch to Save to Gallery.';
+      $('camMsg').hidden = false;
+    }
+  } else {
+    if (otherCount === 0 && $('camVisibility').value === 'selected') $('camVisibility').value = 'family';
+    syncCamAudienceChips();
   }
 }
 
@@ -675,6 +1260,8 @@ function closeCamera() {
   camFilter = 'none';
   camSticker = '';
   camStickerPos = { x: 0.5, y: 0.28 };
+  camTargetPeerId = null;
+  setCamSnapMaxViews(1);
   setStickerTrayOpen(false);
   applyCameraFx();
   $('camMsg').hidden = true;
@@ -686,7 +1273,7 @@ function closeCamera() {
   else dlg.open = false;
 }
 
-async function startCamera() {
+async function startCamera(opts = null) {
   if (typeof navigator === 'undefined' || typeof navigator.mediaDevices?.getUserMedia !== 'function') {
     closeCamera();
     $('cameraFile').click();
@@ -709,10 +1296,13 @@ async function startCamera() {
   $('camShareOptions').hidden = true;
   $('camAfterSnap').hidden = true;
 
-  const otherCount = syncPeopleCheckboxes($('camPeople'), null, true);
-  $('camPeople').hidden = otherCount === 0;
+  const otherCount = Object.keys(names).filter(id => id !== me?.id).length;
+  const initialMode = opts?.mode || (otherCount > 0 ? 'snap' : 'gallery');
+  camTargetPeerId = opts?.peerId || null;
+  for (const box of $('camPeople').querySelectorAll('input')) box.checked = false;
+  setCamSnapMaxViews(1);
   $('camVisibility').value = (otherCount === 0 && $('visibility').value === 'selected') ? 'family' : $('visibility').value;
-  syncCamAudienceChips();
+  setCamMode(initialMode);
 
   const dlg = $('cameraDialog');
   if (!dlg.open) {
@@ -776,6 +1366,93 @@ async function snapCameraPhoto() {
   $('camAfterSnap').hidden = false;
 }
 
+async function refreshPendingRequests() {
+  if (!family || !me || family.created_by !== me.id) {
+    $('pendingRequestsWrap').hidden = true;
+    $('pendingRequestsList').replaceChildren();
+    $('manageFamilySummary').textContent = 'Family members & settings';
+    return;
+  }
+  const rows = (await run(sb.rpc('get_join_requests', { f: family.id }))) || [];
+  const list = $('pendingRequestsList');
+  list.replaceChildren();
+  for (const r of rows) {
+    const li = Object.assign(document.createElement('li'), { className: 'req-item' });
+    const info = document.createElement('div');
+    info.append(
+      Object.assign(document.createElement('strong'), { textContent: r.name || 'Member' }),
+      Object.assign(document.createElement('small'), { textContent: r.email || 'No email on file' })
+    );
+    const actions = Object.assign(document.createElement('div'), { className: 'row' });
+    const acceptBtn = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Accept' });
+    const declineBtn = Object.assign(document.createElement('button'), { type: 'button', className: 'plain danger', textContent: 'Decline' });
+    on(acceptBtn, 'click', async () => {
+      await run(sb.rpc('review_join_request', { req_id: r.id, approve: true }));
+      say(`${r.name || 'Member'} added to ${family.name}.`);
+      await enterFamily();
+    });
+    on(declineBtn, 'click', async () => {
+      await run(sb.rpc('review_join_request', { req_id: r.id, approve: false }));
+      say(`Declined request from ${r.name || 'member'}.`);
+      await refreshPendingRequests();
+    });
+    actions.append(acceptBtn, declineBtn);
+    li.append(info, actions);
+    list.append(li);
+  }
+  $('pendingRequestsWrap').hidden = !rows.length;
+  $('manageFamilySummary').textContent = rows.length
+    ? `Family members & settings (${rows.length} pending)`
+    : 'Family members & settings';
+}
+
+async function refreshMyPendingRequests() {
+  if (!me) return;
+  const rows = (await run(sb.rpc('get_my_join_requests')).catch(() => [])) || [];
+  const list = $('myPendingList');
+  list.replaceChildren();
+  for (const r of rows) {
+    const li = Object.assign(document.createElement('li'), { className: 'req-item' });
+    const info = document.createElement('div');
+    info.append(
+      Object.assign(document.createElement('strong'), { textContent: r.family_name || 'Family' }),
+      Object.assign(document.createElement('small'), {
+        textContent: r.status === 'rejected' ? 'Declined by creator' : 'Waiting for creator approval'
+      })
+    );
+    const cancelBtn = Object.assign(document.createElement('button'), {
+      type: 'button',
+      className: 'plain danger',
+      textContent: r.status === 'rejected' ? 'Dismiss' : 'Cancel'
+    });
+    on(cancelBtn, 'click', async () => {
+      await run(sb.from('join_requests').delete().eq('id', r.id));
+      await refreshMyPendingRequests();
+    });
+    li.append(info, cancelBtn);
+    list.append(li);
+  }
+  $('pendingJoinCard').hidden = !rows.length;
+}
+
+function handleJoinResult(res) {
+  if (typeof res === 'string') {
+    storeSet('fg_family_id', res);
+    say('Joined family.');
+    return true;
+  }
+  if (res?.status === 'member') {
+    if (res.family_id) storeSet('fg_family_id', res.family_id);
+    say(`Joined ${res.family_name || 'family'}.`);
+    return true;
+  }
+  if (res?.status === 'pending') {
+    say(`Request sent to ${res.family_name || 'the family'} — waiting for the creator to accept.`);
+    return false;
+  }
+  return false;
+}
+
 function renderMembersSection(members) {
   const isAdmin = family.created_by === me.id;
   $('rotateInvite').hidden = !isAdmin;
@@ -809,15 +1486,18 @@ function renderMembersSection(members) {
   }
 }
 
-async function refreshAlbums() {
-  const rows = await run(
-    sb.from('photos')
-      .select('album')
-      .eq('family_id', family.id)
-      .not('album', 'is', null)
-      .limit(200)
-  );
-  const albums = [...new Set(rows.map(r => r.album?.trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+async function refreshAlbums(cachedAlbums = null) {
+  let albums = cachedAlbums;
+  if (!Array.isArray(albums)) {
+    const rows = await run(
+      sb.from('photos')
+        .select('album')
+        .eq('family_id', family.id)
+        .not('album', 'is', null)
+        .limit(200)
+    );
+    albums = [...new Set(rows.map(r => r.album?.trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  }
 
   const current = $('albumFilter').value;
   $('albumFilter').replaceChildren(new Option('All photos', ''));
@@ -827,16 +1507,54 @@ async function refreshAlbums() {
     $('albumList').append(Object.assign(document.createElement('option'), { value: a }));
   }
   $('albumFilter').value = albums.includes(current) ? current : '';
+  return albums;
 }
 
-async function enterFamily() {
+function getBootSnapshot(uid) {
+  if (!uid) return null;
+  try {
+    const parsed = JSON.parse(storeGet('fg_boot') || 'null');
+    return parsed?.uid === uid ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveBootSnapshot(members, albums) {
+  if (!me || !family || !myProfile) return;
+  const prev = getBootSnapshot(me.id) || {};
+  try {
+    storeSet('fg_boot', JSON.stringify({
+      uid: me.id,
+      profile: myProfile,
+      families,
+      family,
+      membersByFamily: { ...(prev.membersByFamily || {}), [family.id]: members },
+      albumsByFamily: { ...(prev.albumsByFamily || {}), [family.id]: albums },
+      savedAt: Date.now()
+    }));
+  } catch { }
+}
+
+async function enterFamily(offlineBoot = null) {
   storeSet('fg_family_id', family.id);
   $('familyTitle').textContent = family.name;
   $('familyBadge').textContent = family.name;
   $('menuFamilySection').hidden = false;
   updateInviteDisplay();
 
-  const members = await run(sb.from('members').select('user_id, profiles(name)').eq('family_id', family.id));
+  let members = offlineBoot?.membersByFamily?.[family.id] || null;
+  let isOffline = Boolean(offlineBoot);
+  if (!isOffline) {
+    try {
+      members = await run(sb.from('members').select('user_id, profiles(name)').eq('family_id', family.id));
+    } catch (err) {
+      if (!isNetworkError(err)) throw err;
+      isOffline = true;
+      members = getBootSnapshot(me.id)?.membersByFamily?.[family.id] || [];
+    }
+  }
+  members = members || [];
   names = Object.fromEntries(members.map(m => [m.user_id, m.profiles?.name || 'Member']));
   renderMembersSection(members);
 
@@ -846,8 +1564,26 @@ async function enterFamily() {
   if (otherCount === 0 && $('visibility').value === 'selected') $('visibility').value = 'family';
   $('people').hidden = $('visibility').value !== 'selected' || otherCount === 0;
 
-  await refreshAlbums();
+  const prevTab = activeTab;
+  resetChatState();
+
+  if (isOffline) {
+    const cachedAlbums = offlineBoot?.albumsByFamily?.[family.id]
+      || getBootSnapshot(me.id)?.albumsByFamily?.[family.id]
+      || [];
+    await refreshAlbums(cachedAlbums);
+    await loadGallery(true);
+    say("You're offline — showing saved photos. Connect to sync or message.");
+    return;
+  }
+
+  const albums = await refreshAlbums();
   await loadGallery(true);
+  saveBootSnapshot(members, albums);
+  await refreshPendingRequests().catch(() => { });
+  await refreshChatList().catch(() => { });
+  subscribeChatRealtime();
+  if (prevTab === 'chats') switchAppTab('chats', false);
 
   if (hasPendingShare) {
     hasPendingShare = false;
@@ -872,12 +1608,31 @@ async function start(sessionOverride) {
   closeLightbox();
   closeSlideshow();
 
-  const session = sessionOverride !== undefined
-    ? sessionOverride
-    : (await run(sb.auth.getSession())).session;
+  let session = sessionOverride;
+  if (sessionOverride === undefined) {
+    try {
+      session = (await run(sb.auth.getSession())).session;
+    } catch (err) {
+      if (!isNetworkError(err)) throw err;
+      const lastUid = storeGet('fg_last_uid');
+      const boot = getBootSnapshot(lastUid);
+      if (boot?.profile && boot?.families?.length) {
+        session = { user: { id: lastUid } };
+      } else {
+        showOfflineScreen('Connect to the internet to sign in or refresh your session.');
+        return;
+      }
+    }
+  }
   if (seq !== startSeq) return;
 
   me = session?.user || null;
+  if (me) storeSet('fg_last_uid', me.id);
+  else {
+    storeSet('fg_last_uid', null);
+    storeSet('fg_boot', null);
+    storeSet('fg_family_id', null);
+  }
   closeCamera();
   closeUploadDialog();
   setMenuOpen(false);
@@ -894,9 +1649,14 @@ async function start(sessionOverride) {
     family = null;
     names = {};
     resetGalleryState();
+    resetChatState();
     await clearMediaCache();
     $('resend').hidden = true;
     $('inviteBanner').hidden = !storeGet('fg_pending_invite');
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      showOfflineScreen('Connect to the internet to log in or create your account.');
+      return;
+    }
     $('auth').hidden = false;
     if (typeof location !== 'undefined' && location.protocol === 'file:') {
       say('Open this app via http://localhost or HTTPS (not file://) so sign-in and confirmation links work properly.');
@@ -904,7 +1664,18 @@ async function start(sessionOverride) {
     return;
   }
 
-  myProfile = await run(sb.from('profiles').select('name').eq('id', me.id).maybeSingle());
+  let offlineBoot = null;
+  try {
+    myProfile = await run(sb.from('profiles').select('name').eq('id', me.id).maybeSingle());
+  } catch (err) {
+    if (!isNetworkError(err)) throw err;
+    offlineBoot = getBootSnapshot(me.id);
+    if (!offlineBoot?.profile) {
+      showOfflineScreen('You are offline and have no saved photos yet. Connect to the internet and tap Retry.');
+      return;
+    }
+    myProfile = offlineBoot.profile;
+  }
   if (seq !== startSeq) return;
 
   if (!myProfile || editingProfile) {
@@ -918,13 +1689,12 @@ async function start(sessionOverride) {
   $('editProfileBtn').hidden = false;
 
   const pendingInvite = storeGet('fg_pending_invite');
-  if (pendingInvite) {
+  if (pendingInvite && !offlineBoot) {
     storeSet('fg_pending_invite', null);
     if (UUID_RE.test(pendingInvite)) {
       try {
-        const joinedId = await run(sb.rpc('join_family', { code: pendingInvite }));
-        if (joinedId) storeSet('fg_family_id', joinedId);
-        say('Joined family via invite link.');
+        const res = await run(sb.rpc('join_family', { code: pendingInvite }));
+        handleJoinResult(res);
       } catch (err) {
         say(err?.message || 'Invite link is invalid or expired.', true);
       }
@@ -932,28 +1702,48 @@ async function start(sessionOverride) {
     }
   }
 
-  families = await run(sb.from('families').select('id, name, invite_code, created_by').order('name'));
+  if (offlineBoot) {
+    families = offlineBoot.families || [];
+  } else {
+    try {
+      families = await run(sb.from('families').select('id, name, invite_code, created_by').order('name'));
+    } catch (err) {
+      if (!isNetworkError(err)) throw err;
+      offlineBoot = getBootSnapshot(me.id);
+      if (!offlineBoot?.families?.length) {
+        showOfflineScreen('You are offline and have no saved family data yet. Connect to the internet and tap Retry.');
+        return;
+      }
+      families = offlineBoot.families;
+    }
+  }
   if (seq !== startSeq) return;
 
   if (!families.length) {
     family = null;
     names = {};
     resetGalleryState();
+    resetChatState();
+    if (offlineBoot) {
+      showOfflineScreen('You are offline and have no saved photos yet. Connect to the internet and tap Retry.');
+      return;
+    }
     $('cancelSetup').hidden = true;
     $('setup').hidden = false;
+    refreshMyPendingRequests().catch(() => { });
     return;
   }
 
   $('switchFamilyBtn').hidden = false;
   const savedId = storeGet('fg_family_id');
-  family = families.find(f => f.id === savedId) || families[0];
+  family = families.find(f => f.id === savedId) || offlineBoot?.family || families[0];
 
   $('familySelect').replaceChildren(...families.map(f => new Option(f.name, f.id)));
   $('familySelect').value = family.id;
   $('familySelect').hidden = families.length <= 1;
   $('app').hidden = false;
 
-  await enterFamily();
+  await enterFamily(offlineBoot);
 }
 
 function makeUnavailableBox(text) {
@@ -1780,7 +2570,9 @@ function bindEvents() {
 
   $('menuBtn').addEventListener('click', e => {
     e.stopPropagation();
-    setMenuOpen($('menuPanel').hidden);
+    const opening = $('menuPanel').hidden;
+    setMenuOpen(opening);
+    if (opening && family?.created_by === me?.id) refreshPendingRequests().catch(() => { });
   });
 
   document.addEventListener('click', e => {
@@ -1812,6 +2604,7 @@ function bindEvents() {
     hideAllViews();
     $('cancelSetup').hidden = !families.length;
     $('setup').hidden = false;
+    refreshMyPendingRequests().catch(() => { });
   });
 
   on($('cancelSetup'), 'click', () => {
@@ -1861,10 +2654,14 @@ function bindEvents() {
   on($('join'), 'submit', async () => {
     const code = $('code').value.trim();
     if (!UUID_RE.test(code)) throw new Error('Invite code must be a valid UUID.');
-    const joinedId = await run(sb.rpc('join_family', { code }));
-    if (joinedId) storeSet('fg_family_id', joinedId);
+    const res = await run(sb.rpc('join_family', { code }));
+    const joinedImmediately = handleJoinResult(res);
     $('join').reset();
-    await start();
+    if (joinedImmediately) {
+      await start();
+    } else {
+      await refreshMyPendingRequests();
+    }
   });
 
   on($('create'), 'submit', async () => {
@@ -1894,12 +2691,53 @@ function bindEvents() {
   });
 
   $('openUploadBtn').addEventListener('click', openUploadDialog);
+  $('galleryTabBtn').addEventListener('click', () => switchAppTab('gallery'));
+  $('chatsTabBtn').addEventListener('click', () => switchAppTab('chats'));
+  $('chatBackBtn').addEventListener('click', () => $('chatsView').classList.remove('in-thread'));
+  on($('chatDeleteBtn'), 'click', async () => {
+    if (!activeChatId) return;
+    const peerLabel = names[activeChatPeerId] || 'this member';
+    if (!confirm(`Delete chat with ${peerLabel} from your list?`)) return;
+    const deletedKeys = await run(sb.rpc('delete_chat', { cid: activeChatId }));
+    if (Array.isArray(deletedKeys) && deletedKeys.length) {
+      await Promise.resolve(sb.storage.from('photos').remove(deletedKeys)).catch(() => { });
+    }
+    activeChatId = null;
+    activeChatPeerId = null;
+    chatThreadMessages = [];
+    $('chatMessages').replaceChildren();
+    $('chatActive').hidden = true;
+    $('chatEmpty').hidden = false;
+    $('chatsView').classList.remove('in-thread');
+    await refreshChatList().catch(() => { });
+    say('Chat deleted.');
+  });
+  $('chatCamBtn').addEventListener('click', () => startCamera({ mode: 'snap', peerId: activeChatPeerId }).catch(err => say(err?.message || 'Could not open camera.', true)));
+  $('chatSnapQuickBtn').addEventListener('click', () => startCamera({ mode: 'snap', peerId: activeChatPeerId }).catch(err => say(err?.message || 'Could not open camera.', true)));
+  on($('chatForm'), 'submit', async () => {
+    if (!activeChatId) return;
+    const body = $('chatInput').value.trim();
+    if (!body) return;
+    $('chatInput').value = '';
+    const msgId = uuid();
+    await run(sb.from('messages').insert({
+      id: msgId,
+      chat_id: activeChatId,
+      kind: 'text',
+      body
+    }));
+    await loadChatMessages(activeChatId);
+    await markChatRead(activeChatId).catch(() => { });
+    await refreshChatList().catch(() => { });
+  });
+  $('snapClose').addEventListener('click', closeSnapViewer);
+  $('snapDialog').addEventListener('click', e => { if (e.target === $('snapDialog')) closeSnapViewer(); });
   $('quickCameraBtn').addEventListener('click', () => startCamera().catch(err => say(err?.message || 'Could not open camera.', true)));
   $('uploadClose').addEventListener('click', closeUploadDialog);
   $('uploadDialog').addEventListener('click', e => { if (e.target === $('uploadDialog')) closeUploadDialog(); });
 
   $('chooseFilesBtn').addEventListener('click', () => $('files').click());
-  $('takePhotoBtn').addEventListener('click', () => startCamera().catch(err => say(err?.message || 'Could not open camera.', true)));
+  $('takePhotoBtn').addEventListener('click', () => startCamera({ mode: 'gallery' }).catch(err => say(err?.message || 'Could not open camera.', true)));
   $('clearFilesBtn').addEventListener('click', () => clearPreviews());
   $('files').addEventListener('change', e => {
     addPendingFiles([...e.target.files]);
@@ -1918,10 +2756,12 @@ function bindEvents() {
   $('cameraDialog').addEventListener('click', e => { if (e.target === $('cameraDialog')) closeCamera(); });
   on($('camFlip'), 'click', async () => {
     camFacing = camFacing === 'environment' ? 'user' : 'environment';
-    await startCamera();
+    await startCamera({ mode: camMode, peerId: camTargetPeerId });
   });
   on($('camSnap'), 'click', () => snapCameraPhoto());
-  on($('camRetake'), 'click', () => startCamera());
+  on($('camRetake'), 'click', () => startCamera({ mode: camMode, peerId: camTargetPeerId }));
+  $('camModeSnap').addEventListener('click', () => setCamMode('snap'));
+  $('camModeGallery').addEventListener('click', () => setCamMode('gallery'));
   $('camFilters').addEventListener('click', e => {
     const btn = e.target.closest?.('[data-filter]');
     if (!btn) return;
@@ -1975,10 +2815,27 @@ function bindEvents() {
     $('camMsg').hidden = true;
     syncCamAudienceChips();
   });
+  $('camSnapRules').addEventListener('click', e => {
+    const btn = e.target.closest?.('[data-limit]');
+    if (!btn) return;
+    const raw = Number(btn.dataset.limit);
+    setCamSnapMaxViews(raw === 0 ? null : raw);
+  });
+  $('camSnapAll').addEventListener('click', () => {
+    const boxes = [...$('camPeople').querySelectorAll('input')];
+    const shouldCheck = !boxes.every(b => b.checked);
+    for (const box of boxes) box.checked = shouldCheck;
+    $('camMsg').hidden = true;
+    syncSnapAllChip();
+  });
   $('camPeople').addEventListener('change', () => {
+    $('camMsg').hidden = true;
+    if (camMode === 'snap') {
+      syncSnapAllChip();
+      return;
+    }
     const anyChecked = [...$('camPeople').querySelectorAll('input:checked')].length > 0;
     $('camVisibility').value = anyChecked ? 'selected' : 'private';
-    $('camMsg').hidden = true;
     syncCamAudienceChips();
   });
 
@@ -1994,8 +2851,22 @@ function bindEvents() {
   });
   on($('camSend'), 'click', async () => {
     if (!camCapturedFile && !camRawCanvas) return;
-    const visibility = $('camVisibility').value;
     const chosen = [...$('camPeople').querySelectorAll('input:checked')].map(box => box.value);
+    if (camMode === 'snap') {
+      if (!chosen.length) {
+        $('camMsg').textContent = 'Choose at least one family member to send a Snap.';
+        $('camMsg').hidden = false;
+        return;
+      }
+      const maxViews = camSnapMaxViews;
+      const file = await exportCameraFile();
+      closeCamera();
+      await sendDirectSnaps(file, chosen, maxViews);
+      say(chosen.length === 1 ? `Snap sent to ${names[chosen[0]] || 'member'}.` : `Snap sent to ${chosen.length} members.`);
+      return;
+    }
+
+    const visibility = $('camVisibility').value;
     if (visibility === 'selected' && !chosen.length) {
       $('camMsg').textContent = 'Choose at least one person.';
       $('camMsg').hidden = false;
@@ -2029,6 +2900,7 @@ function bindEvents() {
 
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape' && !$('menuPanel').hidden) setMenuOpen(false);
+    if (e.key === 'Escape' && $('snapDialog').open) closeSnapViewer();
     if (e.key === 'Escape' && $('cameraDialog').open) closeCamera();
     if (e.key === 'Escape' && $('uploadDialog').open) closeUploadDialog();
     if ($('slideshowDialog').open) {
@@ -2239,9 +3111,35 @@ function bindEvents() {
     }
   });
 
+  $('retryOnlineBtn').addEventListener('click', () => {
+    if (!sb) {
+      if (typeof location !== 'undefined' && typeof location.reload === 'function') location.reload();
+      return;
+    }
+    say('');
+    start().catch(err => say(err?.message || 'Still offline. Please check your connection.', true));
+  });
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('online', () => {
+      if (!sb) {
+        if (typeof location !== 'undefined' && typeof location.reload === 'function') location.reload();
+        return;
+      }
+      if (!$('offlineView').hidden || (me && !$('app').hidden)) {
+        say('');
+        start().catch(() => { });
+      }
+    });
+    window.addEventListener('offline', () => {
+      if (family && !$('app').hidden) say("You're offline — showing saved photos.");
+    });
+  }
+
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && family && !$('app').hidden) {
       refreshStaleUrls().catch(() => { });
+      refreshChatList().catch(() => { });
     }
   });
 
@@ -2273,6 +3171,7 @@ function initPwa() {
 }
 
 function init() {
+  initPwa();
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('error', e => {
       if (e?.message && e.message !== 'Script error.' && !$('msg')?.textContent) say(e.message, true);
@@ -2281,14 +3180,21 @@ function init() {
 
   try {
     if (typeof supabase === 'undefined' || typeof SUPABASE_URL === 'undefined' || typeof SUPABASE_KEY === 'undefined') {
-      say('App configuration or Supabase library failed to load.', true);
+      $('retryOnlineBtn').addEventListener('click', () => {
+        if (typeof location !== 'undefined' && typeof location.reload === 'function') location.reload();
+      });
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('online', () => {
+          if (typeof location !== 'undefined' && typeof location.reload === 'function') location.reload();
+        });
+      }
+      showOfflineScreen('You are offline and app libraries are not cached yet. Connect to the internet and tap Retry.');
       return;
     }
 
     sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
     captureInviteFromUrl();
     bindEvents();
-    initPwa();
 
     sb.auth.onAuthStateChange((event, session) => {
       if (event === 'INITIAL_SESSION' || event === 'TOKEN_REFRESHED') return;

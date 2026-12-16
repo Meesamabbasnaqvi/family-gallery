@@ -1,19 +1,25 @@
-const CACHE_NAME = 'family-gallery-shell-v5';
+const CACHE_NAME = 'family-gallery-shell-v10';
+const SUPABASE_CDN = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2';
 const SHELL_ASSETS = [
   './',
   './index.html',
-  './style.css?v=12',
-  './config.js?v=12',
-  './app.js?v=12',
+  './style.css?v=17',
+  './config.js?v=17',
+  './app.js?v=17',
   './manifest.webmanifest',
   './icons/icon-192.png',
   './icons/icon-512.png'
 ];
 
 self.addEventListener('install', event => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then(cache => cache.addAll(SHELL_ASSETS)).catch(() => { })
-  );
+  event.waitUntil((async () => {
+    try {
+      const cache = await caches.open(CACHE_NAME);
+      await cache.addAll(SHELL_ASSETS).catch(() => { });
+      const cdnRes = await fetch(SUPABASE_CDN, { mode: 'cors' }).catch(() => null);
+      if (cdnRes && cdnRes.ok) await cache.put(SUPABASE_CDN, cdnRes);
+    } catch { }
+  })());
   self.skipWaiting();
 });
 
@@ -77,9 +83,11 @@ self.addEventListener('fetch', event => {
     return;
   }
 
-  if (request.method !== 'GET' || url.origin !== self.location.origin) return;
+  const isLocalGet = request.method === 'GET' && url.origin === self.location.origin;
+  const isSupabaseLib = request.method === 'GET' && url.href === SUPABASE_CDN;
+  if (!isLocalGet && !isSupabaseLib) return;
 
-  // Network-first for app shell so updates apply immediately while keeping offline shell
+  // Network-first for app shell + Supabase client so updates apply online while keeping offline boot
   event.respondWith(
     fetch(request)
       .then(res => {
@@ -89,6 +97,13 @@ self.addEventListener('fetch', event => {
         }
         return res;
       })
-      .catch(() => caches.match(request))
+      .catch(async () => {
+        const hit = await caches.match(request);
+        if (hit) return hit;
+        if (request.mode === 'navigate') {
+          return (await caches.match('./index.html')) || (await caches.match('./'));
+        }
+        return Response.error();
+      })
   );
 });

@@ -11,7 +11,7 @@
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="apple-touch-icon" href="icons/icon-192.png">
   <link rel="icon" type="image/png" href="icons/icon-192.png">
-  <link rel="stylesheet" href="style.css?v=12">
+  <link rel="stylesheet" href="style.css?v=17">
 </head>
 
 <body>
@@ -33,7 +33,11 @@
           <select id="familySelect" aria-label="Switch family" hidden></select>
           <p id="invite" class="muted"></p>
           <details id="manageFamily">
-            <summary>Family members &amp; settings</summary>
+            <summary id="manageFamilySummary">Family members &amp; settings</summary>
+            <div id="pendingRequestsWrap" class="stack" hidden>
+              <strong>Pending join requests</strong>
+              <ul id="pendingRequestsList" class="req-list"></ul>
+            </div>
             <ul id="memberList"></ul>
             <div class="row">
               <button id="rotateInvite" type="button" class="plain" hidden>New invite code</button>
@@ -52,6 +56,14 @@
     </div>
   </header>
   <p id="msg" role="status"></p>
+
+  <section id="offlineView" class="card stack" hidden>
+    <h2 id="offlineTitle">You are offline</h2>
+    <p id="offlineBody" class="muted">Connect to the internet to sign in or load new photos.</p>
+    <div class="row">
+      <button id="retryOnlineBtn" type="button">Retry</button>
+    </div>
+  </section>
 
   <form id="auth" class="card" hidden>
     <p id="inviteBanner" class="muted" hidden>You were invited to a family. Log in or create an account to join.</p>
@@ -86,8 +98,12 @@
     <form id="join" class="card">
       <h2>Join your family</h2>
       <input id="code" placeholder="Invite code" required>
-      <button>Join</button>
+      <button>Request to join</button>
     </form>
+    <div id="pendingJoinCard" class="card stack" hidden>
+      <h2>Join requests</h2>
+      <ul id="myPendingList" class="req-list"></ul>
+    </div>
     <form id="create" class="card">
       <h2>Or start a new family</h2>
       <input id="familyName" placeholder="Family name" required>
@@ -97,25 +113,62 @@
   </section>
 
   <main id="app" hidden>
-    <div id="filters" class="filter-bar row between">
-      <div class="row">
-        <label class="row">Album:
-          <select id="albumFilter">
-            <option value="">All photos</option>
-          </select>
-        </label>
-        <span id="photoCount" class="muted"></span>
-      </div>
-      <div class="row">
-        <button id="refreshBtn" type="button" class="plain" title="Check for new photos">Refresh</button>
-        <button id="slideshowBtn" type="button" class="plain" hidden>Slideshow</button>
-        <button id="openUploadBtn" type="button">+ Add memories</button>
-        <button id="quickCameraBtn" type="button" class="plain">Camera</button>
-      </div>
+    <div class="view-tabs row">
+      <button id="galleryTabBtn" type="button" class="tab-btn active">Gallery</button>
+      <button id="chatsTabBtn" type="button" class="tab-btn">Chats <span id="chatBadge" class="pill-count" hidden></span></button>
     </div>
 
-    <div id="gallery"></div>
-    <button id="more" type="button" class="plain" hidden>Load more</button>
+    <section id="galleryView">
+      <div id="filters" class="filter-bar row between">
+        <div class="row">
+          <label class="row">Album:
+            <select id="albumFilter">
+              <option value="">All photos</option>
+            </select>
+          </label>
+          <span id="photoCount" class="muted"></span>
+        </div>
+        <div class="row">
+          <button id="refreshBtn" type="button" class="plain" title="Check for new photos">Refresh</button>
+          <button id="slideshowBtn" type="button" class="plain" hidden>Slideshow</button>
+          <button id="openUploadBtn" type="button">+ Add memories</button>
+          <button id="quickCameraBtn" type="button" class="plain">Camera</button>
+        </div>
+      </div>
+
+      <div id="gallery"></div>
+      <button id="more" type="button" class="plain" hidden>Load more</button>
+    </section>
+
+    <section id="chatsView" class="chat-shell" hidden>
+      <aside id="chatListPane" class="card chat-list-pane">
+        <div class="row between">
+          <h2>Family chats</h2>
+          <button id="chatSnapQuickBtn" type="button" class="plain">Snap</button>
+        </div>
+        <ul id="chatList" class="chat-list"></ul>
+      </aside>
+      <section id="chatThreadPane" class="card chat-thread-pane">
+        <p id="chatEmpty" class="empty">Select a family member to message or send a Snap.</p>
+        <div id="chatActive" class="chat-active" hidden>
+          <div class="chat-head row between">
+            <div class="row">
+              <button id="chatBackBtn" type="button" class="plain mobile-only">&larr;</button>
+              <strong id="chatPeerName"></strong>
+            </div>
+            <div class="row">
+              <button id="chatDeleteBtn" type="button" class="plain danger">Delete chat</button>
+              <button id="chatCamBtn" type="button">Send Snap</button>
+            </div>
+          </div>
+          <ul id="chatMessages" class="chat-messages"></ul>
+          <form id="chatForm" class="row chat-compose">
+            <input id="chatInput" placeholder="Send a chat message..." maxlength="1000" required>
+            <button>Send</button>
+          </form>
+        </div>
+      </section>
+    </section>
   </main>
 
   <dialog id="uploadDialog">
@@ -265,8 +318,20 @@
         <div id="camShareOptions" class="cam-send-sheet" hidden>
           <p id="camMsg" class="err-inline" hidden></p>
           <div class="cam-audience">
-            <span class="cam-label">Send to:</span>
-            <div class="cam-chips">
+            <div id="camModeRow" class="cam-chips">
+              <button id="camModeSnap" type="button" class="chip active">Send Snap (Chat)</button>
+              <button id="camModeGallery" type="button" class="chip">Save to Gallery</button>
+            </div>
+            <div id="camSnapRules" class="cam-chips">
+              <button id="camSnapOnce" type="button" class="chip active" data-limit="1">View once</button>
+              <button id="camSnapReplay" type="button" class="chip" data-limit="2">Replay (2x)</button>
+              <button id="camSnapKeep" type="button" class="chip" data-limit="0">Keep in chat</button>
+            </div>
+            <span id="camSendLabel" class="cam-label">Send Snap to:</span>
+            <div id="camSnapPills" class="cam-chips">
+              <button id="camSnapAll" type="button" class="chip">Whole family</button>
+            </div>
+            <div id="camGalleryPills" class="cam-chips" hidden>
               <button id="camAudiencePrivate" type="button" class="chip" data-vis="private">Only me</button>
               <button id="camAudienceFamily" type="button" class="chip" data-vis="family">Whole family</button>
             </div>
@@ -318,9 +383,20 @@
     </div>
   </dialog>
 
+  <dialog id="snapDialog" class="slideshow-dialog">
+    <div id="snapStage" class="ss-stage"></div>
+    <div class="ss-overlay row between">
+      <div class="ss-meta">
+        <strong id="snapMeta"></strong>
+        <span id="snapTimer" class="muted"></span>
+      </div>
+      <button id="snapClose" type="button" class="plain">Close</button>
+    </div>
+  </dialog>
+
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2" crossorigin="anonymous"></script>
-  <script src="config.js?v=12"></script>
-  <script src="app.js?v=12"></script>
+  <script src="config.js?v=17"></script>
+  <script src="app.js?v=17"></script>
 </body>
 
 </html>

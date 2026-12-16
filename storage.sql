@@ -16,7 +16,7 @@ drop policy if exists photo_upload on storage.objects;
 create policy photo_upload on storage.objects for insert to authenticated
   with check (bucket_id = 'photos' and (storage.foldername(name))[1] = auth.uid()::text);
 
--- You can view your own files, plus any photo/thumbnail the table rules let you see
+-- You can view your own files, plus any gallery photo/thumbnail or unconsumed chat snap you can access
 drop policy if exists photo_view on storage.objects;
 create policy photo_view on storage.objects for select to authenticated
   using (bucket_id = 'photos' and (
@@ -25,6 +25,7 @@ create policy photo_view on storage.objects for select to authenticated
       select 1 from public.photos p
       where p.file_key = objects.name or p.thumb_key = objects.name
     )
+    or public.can_view_snap(objects.name)
   ));
 
 drop policy if exists photo_remove on storage.objects;
