@@ -3,7 +3,7 @@
 
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <meta name="theme-color" content="#4f46e5">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="icons/icon-192.png">
   <link rel="icon" type="image/png" href="icons/icon-192.png">
   <script>try{var t=localStorage.getItem('fg_theme')||'indigo';document.documentElement.dataset.theme=t;}catch(e){}</script>
-  <link rel="stylesheet" href="style.css?v=27">
+  <link rel="stylesheet" href="style.css?v=28">
 </head>
 
 <body>
@@ -83,6 +83,7 @@
         </div>
           <div class="row between">
             <button id="editProfileBtn" type="button" class="plain" hidden></button>
+            <button id="refreshBtn" type="button" class="plain" title="Check for new photos">Refresh</button>
             <button id="installBtn" type="button" class="plain" hidden>Install app</button>
             <button id="logout" type="button" class="plain danger" hidden>Log out</button>
           </div>
@@ -187,7 +188,6 @@
           <span id="photoCount" class="muted"></span>
         </div>
         <div class="row filter-actions">
-          <button id="refreshBtn" type="button" class="plain" title="Check for new photos">Sync</button>
           <button id="slideshowBtn" type="button" class="plain" hidden>Slideshow</button>
           <button id="openUploadBtn" type="button" class="add-btn">+ Add</button>
         </div>
@@ -280,6 +280,7 @@
     <div class="lb-bar row between">
       <div class="row lb-actions">
         <button id="lbLike" type="button" class="plain"></button>
+        <button id="lbZoomBtn" type="button" class="plain">Zoom</button>
         <button id="lbDetailsBtn" type="button" class="plain" aria-expanded="false">Details <span id="lbCommentCount" class="lb-count"></span></button>
       </div>
       <div class="row lb-actions">
@@ -479,9 +480,9 @@
     </div>
   </dialog>
 
-  <script src="vendor/supabase.min.js?v=27"></script>
-  <script src="config.js?v=27"></script>
-  <script src="app.js?v=27"></script>
+  <script src="vendor/supabase.min.js?v=28"></script>
+  <script src="config.js?v=28"></script>
+  <script src="app.js?v=28"></script>
 </body>
 
 </html>

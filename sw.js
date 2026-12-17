@@ -1,11 +1,11 @@
-const CACHE_NAME = 'family-gallery-shell-v20';
+const CACHE_NAME = 'family-gallery-shell-v21';
 const SHELL_ASSETS = [
   './',
   './index.html',
-  './style.css?v=27',
-  './vendor/supabase.min.js?v=27',
-  './config.js?v=27',
-  './app.js?v=27',
+  './style.css?v=28',
+  './vendor/supabase.min.js?v=28',
+  './config.js?v=28',
+  './app.js?v=28',
   './manifest.webmanifest',
   './icons/icon-192.png',
   './icons/icon-512.png'
