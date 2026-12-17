@@ -1549,8 +1549,15 @@ function setMenuOpen(open) {
   $('menuBtn').setAttribute('aria-expanded', String(Boolean(open)));
 }
 
+function setLbDrawerOpen(open) {
+  const isOpen = Boolean(open);
+  if ($('lbDrawer')) $('lbDrawer').hidden = !isOpen;
+  $('lbDetailsBtn')?.setAttribute('aria-expanded', String(isOpen));
+}
+
 function closeLightbox() {
   activeLightboxIdx = -1;
+  setLbDrawerOpen(false);
   const dlg = $('lightbox');
   $('lbStage').replaceChildren();
   if (dlg.open && typeof dlg.close === 'function') dlg.close();
@@ -2930,6 +2937,7 @@ async function openLightbox(photoId) {
     if (typeof dlg.showModal === 'function') dlg.showModal();
     else dlg.open = true;
   }
+  setLbDrawerOpen(false);
 
   $('lbTitle').textContent = `${idx + 1} of ${galleryPhotos.length}`;
   $('lbPrev').disabled = idx <= 0;
@@ -3820,6 +3828,11 @@ function bindEvents() {
   });
 
   $('lbClose').addEventListener('click', closeLightbox);
+  $('lbDetailsBtn')?.addEventListener('click', () => setLbDrawerOpen($('lbDrawer')?.hidden));
+  $('lbDrawerClose')?.addEventListener('click', () => setLbDrawerOpen(false));
+  $('lbStage').addEventListener('click', e => {
+    if (e.target === $('lbStage') && $('lbDrawer') && !$('lbDrawer').hidden) setLbDrawerOpen(false);
+  });
   $('lbPrev').addEventListener('click', () => { if (activeLightboxIdx > 0) openLightbox(galleryPhotos[activeLightboxIdx - 1].id); });
   $('lbNext').addEventListener('click', () => { if (activeLightboxIdx < galleryPhotos.length - 1) openLightbox(galleryPhotos[activeLightboxIdx + 1].id); });
   $('lightbox').addEventListener('click', e => { if (e.target === $('lightbox')) closeLightbox(); });
@@ -3845,7 +3858,10 @@ function bindEvents() {
       return;
     }
     if (!$('lightbox').open) return;
-    if (e.key === 'Escape') closeLightbox();
+    if (e.key === 'Escape') {
+      if ($('lbDrawer') && !$('lbDrawer').hidden) setLbDrawerOpen(false);
+      else closeLightbox();
+    }
     else if (e.key === 'ArrowLeft' && activeLightboxIdx > 0) openLightbox(galleryPhotos[activeLightboxIdx - 1].id);
     else if (e.key === 'ArrowRight' && activeLightboxIdx < galleryPhotos.length - 1) openLightbox(galleryPhotos[activeLightboxIdx + 1].id);
   });

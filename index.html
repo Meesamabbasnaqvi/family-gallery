@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="icons/icon-192.png">
   <link rel="icon" type="image/png" href="icons/icon-192.png">
   <script>try{var t=localStorage.getItem('fg_theme')||'indigo';document.documentElement.dataset.theme=t;}catch(e){}</script>
-  <link rel="stylesheet" href="style.css?v=26">
+  <link rel="stylesheet" href="style.css?v=27">
 </head>
 
 <body>
@@ -264,24 +264,33 @@
     </form>
   </dialog>
 
-  <dialog id="lightbox">
+  <dialog id="lightbox" class="lb-viewer">
     <div class="lb-head row between">
-      <span id="lbTitle" class="muted"></span>
-      <div class="row">
+      <div class="lb-head-info">
+        <span id="lbTitle"></span>
+        <span id="lbMeta"></span>
+      </div>
+      <div class="row lb-nav-btns">
         <button id="lbPrev" type="button" class="plain" aria-label="Previous">&larr;</button>
         <button id="lbNext" type="button" class="plain" aria-label="Next">&rarr;</button>
         <button id="lbClose" type="button" class="plain" aria-label="Close">&times;</button>
       </div>
     </div>
     <div id="lbStage" class="lb-stage"></div>
-    <div class="lb-body">
-      <div class="row between lb-meta-bar">
-        <div id="lbMeta" class="muted"></div>
-        <div class="row lb-actions">
-          <button id="lbLike" type="button" class="plain"></button>
-          <button id="lbWindow" type="button" class="plain">New window</button>
-          <button id="lbDownload" type="button" class="plain">Download</button>
-        </div>
+    <div class="lb-bar row between">
+      <div class="row lb-actions">
+        <button id="lbLike" type="button" class="plain"></button>
+        <button id="lbDetailsBtn" type="button" class="plain" aria-expanded="false">Details <span id="lbCommentCount" class="lb-count"></span></button>
+      </div>
+      <div class="row lb-actions">
+        <button id="lbDownload" type="button" class="plain">Download</button>
+        <button id="lbWindow" type="button" class="plain">Open</button>
+      </div>
+    </div>
+    <div id="lbDrawer" class="lb-body" hidden>
+      <div class="row between lb-drawer-head">
+        <strong>Photo details</strong>
+        <button id="lbDrawerClose" type="button" class="plain" aria-label="Hide details">&times;</button>
       </div>
       <p id="lbCaption"></p>
       <details id="lbEdit" hidden>
@@ -304,10 +313,7 @@
         </form>
       </details>
       <div class="lb-comments">
-        <div class="lb-comments-head row between">
-          <strong class="lb-comments-title">Comments</strong>
-          <span id="lbCommentCount" class="muted"></span>
-        </div>
+        <strong class="lb-comments-title">Comments</strong>
         <ul id="lbComments"></ul>
         <form id="lbCommentForm" class="row comment-compose">
           <input id="lbCommentInput" placeholder="Add a comment..." maxlength="500" required>
@@ -473,9 +479,9 @@
     </div>
   </dialog>
 
-  <script src="vendor/supabase.min.js?v=26"></script>
-  <script src="config.js?v=26"></script>
-  <script src="app.js?v=26"></script>
+  <script src="vendor/supabase.min.js?v=27"></script>
+  <script src="config.js?v=27"></script>
+  <script src="app.js?v=27"></script>
 </body>
 
 </html>
