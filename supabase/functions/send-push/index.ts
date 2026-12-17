@@ -1,0 +1,169 @@
+// Supabase Edge Function: sends Web Push notifications on DB webhook INSERT events.
+// Deploy:
+//   supabase secrets set VAPID_PUBLIC_KEY=... VAPID_PRIVATE_KEY=... VAPID_SUBJECT=mailto:you@example.com
+//   supabase functions deploy send-push --no-verify-jwt
+// Then create Database Webhooks in Supabase Dashboard (or pg_net) calling this URL on INSERT for:
+//   public.messages, public.photos, public.photo_comments, public.join_requests
+
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import webpush from 'npm:web-push@3.6.7';
+
+const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? '';
+const SERVICE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
+const VAPID_PUBLIC = Deno.env.get('VAPID_PUBLIC_KEY') ?? '';
+const VAPID_PRIVATE = Deno.env.get('VAPID_PRIVATE_KEY') ?? '';
+const VAPID_SUBJECT = Deno.env.get('VAPID_SUBJECT') ?? 'mailto:admin@example.com';
+
+if (VAPID_PUBLIC && VAPID_PRIVATE) {
+  webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC, VAPID_PRIVATE);
+}
+
+const sb = createClient(SUPABASE_URL, SERVICE_KEY);
+
+async function profileName(userId: string | null | undefined): Promise<string> {
+  if (!userId) return 'Family';
+  const { data } = await sb.from('profiles').select('name').eq('id', userId).maybeSingle();
+  return data?.name || 'Family';
+}
+
+async function resolveEvent(table: string, record: Record<string, unknown>) {
+  if (table === 'messages') {
+    const chatId = String(record.chat_id || '');
+    const senderId = String(record.sender_id || '');
+    if (!chatId || !senderId) return null;
+    const { data: members } = await sb
+      .from('chat_members')
+      .select('user_id')
+      .eq('chat_id', chatId)
+      .neq('user_id', senderId);
+    const recipients = (members || []).map(m => m.user_id).filter(Boolean);
+    if (!recipients.length) return null;
+    const sender = await profileName(senderId);
+    const isSnap = record.kind === 'snap';
+    return {
+      recipients,
+      payload: {
+        title: isSnap ? `New Snap from ${sender}` : sender,
+        body: isSnap ? 'Tap to view before it expires' : String(record.body || 'Sent a message').slice(0, 140),
+        tag: `fg-chat-${chatId}`,
+        tab: 'chats',
+        peerId: senderId
+      }
+    };
+  }
+
+  if (table === 'photos') {
+    const familyId = String(record.family_id || '');
+    const ownerId = String(record.owner_id || '');
+    if (!familyId || !ownerId || record.visibility !== 'family') return null;
+    const { data: members } = await sb
+      .from('members')
+      .select('user_id')
+      .eq('family_id', familyId)
+      .neq('user_id', ownerId);
+    const recipients = (members || []).map(m => m.user_id).filter(Boolean);
+    if (!recipients.length) return null;
+    const owner = await profileName(ownerId);
+    return {
+      recipients,
+      payload: {
+        title: `New memory from ${owner}`,
+        body: String(record.caption || record.album || 'Added a new photo to your family gallery').slice(0, 140),
+        tag: `fg-photo-${record.id}`,
+        tab: 'gallery',
+        photoId: String(record.id || '')
+      }
+    };
+  }
+
+  if (table === 'photo_comments') {
+    const photoId = String(record.photo_id || '');
+    const authorId = String(record.user_id || '');
+    if (!photoId || !authorId) return null;
+    const { data: photo } = await sb.from('photos').select('owner_id').eq('id', photoId).maybeSingle();
+    if (!photo?.owner_id || photo.owner_id === authorId) return null;
+    const author = await profileName(authorId);
+    return {
+      recipients: [photo.owner_id],
+      payload: {
+        title: `${author} commented on your photo`,
+        body: String(record.body || '').slice(0, 140),
+        tag: `fg-comment-${photoId}`,
+        tab: 'gallery',
+        photoId
+      }
+    };
+  }
+
+  if (table === 'join_requests') {
+    const familyId = String(record.family_id || '');
+    if (!familyId || record.status !== 'pending') return null;
+    const { data: fam } = await sb.from('families').select('name, created_by').eq('id', familyId).maybeSingle();
+    if (!fam?.created_by || fam.created_by === record.user_id) return null;
+    return {
+      recipients: [fam.created_by],
+      payload: {
+        title: `Join request for ${fam.name || 'your family'}`,
+        body: `${String(record.email || 'Someone')} wants to join. Open menu to review.`,
+        tag: `fg-join-${familyId}`,
+        tab: 'gallery',
+        requests: true
+      }
+    };
+  }
+
+  return null;
+}
+
+Deno.serve(async req => {
+  if (req.method !== 'POST') return new Response('Method not allowed', { status: 405 });
+  if (!VAPID_PUBLIC || !VAPID_PRIVATE) {
+    return new Response(JSON.stringify({ error: 'VAPID keys not configured' }), { status: 500 });
+  }
+
+  const event = await req.json().catch(() => null);
+  if (!event || event.type !== 'INSERT' || !event.record) {
+    return new Response(JSON.stringify({ skipped: true }), { status: 200 });
+  }
+
+  const resolved = await resolveEvent(String(event.table || ''), event.record);
+  if (!resolved?.recipients?.length) {
+    return new Response(JSON.stringify({ sent: 0 }), { status: 200 });
+  }
+
+  const { data: subs } = await sb
+    .from('push_subscriptions')
+    .select('endpoint, p256dh, auth')
+    .in('user_id', resolved.recipients);
+
+  if (!subs?.length) {
+    return new Response(JSON.stringify({ sent: 0 }), { status: 200 });
+  }
+
+  const body = JSON.stringify(resolved.payload);
+  let sent = 0;
+  const stale: string[] = [];
+
+  await Promise.all(
+    subs.map(async sub => {
+      try {
+        await webpush.sendNotification(
+          { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
+          body
+        );
+        sent++;
+      } catch (err) {
+        const code = (err as { statusCode?: number })?.statusCode;
+        if (code === 404 || code === 410) stale.push(sub.endpoint);
+      }
+    })
+  );
+
+  if (stale.length) {
+    await sb.from('push_subscriptions').delete().in('endpoint', stale);
+  }
+
+  return new Response(JSON.stringify({ sent, removedStale: stale.length }), {
+    headers: { 'content-type': 'application/json' }
+  });
+});

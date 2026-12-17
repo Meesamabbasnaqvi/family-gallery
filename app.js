@@ -166,9 +166,215 @@ let activeSnapMsg = null;
 let snapTimerInterval = null;
 let snapSecondsLeft = 0;
 let snapBlobUrl = null;
+let pendingNotifTarget = null;
 
 const storeGet = key => { try { return localStorage.getItem(key); } catch { return null; } };
 const storeSet = (key, val) => { try { val ? localStorage.setItem(key, val) : localStorage.removeItem(key); } catch { } };
+
+function urlBase64ToUint8Array(base64) {
+  const pad = '='.repeat((4 - (base64.length % 4)) % 4);
+  const raw = atob((base64 + pad).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from(raw, c => c.charCodeAt(0));
+}
+
+function getVapidPublicKey() {
+  return typeof VAPID_PUBLIC_KEY === 'string' ? VAPID_PUBLIC_KEY.trim() : '';
+}
+
+function isNotifySupported() {
+  return !isNativeCap() && typeof Notification !== 'undefined';
+}
+
+function updateNotifyUI(pushSubscribed = false) {
+  const row = $('notifyRow');
+  const btn = $('notifyBtn');
+  const status = $('notifyStatus');
+  if (!row || !btn || !status) return;
+  if (!isNotifySupported()) {
+    row.hidden = true;
+    return;
+  }
+  row.hidden = false;
+  const perm = Notification.permission;
+  const enabled = perm === 'granted' && storeGet('fg_notify') !== 'off';
+  if (perm === 'denied') {
+    btn.textContent = 'Alerts blocked';
+    btn.disabled = true;
+    status.textContent = 'Blocked in browser';
+    return;
+  }
+  btn.disabled = false;
+  if (enabled) {
+    btn.textContent = 'Disable alerts';
+    status.textContent = pushSubscribed ? 'On (Push + Live)' : (getVapidPublicKey() ? 'On (Syncing push...)' : 'On (Live)');
+  } else {
+    btn.textContent = 'Enable alerts';
+    status.textContent = 'Off';
+  }
+}
+
+async function getSwReg() {
+  if (isNativeCap() || typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return null;
+  try {
+    return (await navigator.serviceWorker.getRegistration?.('./')) || (await navigator.serviceWorker.ready) || null;
+  } catch {
+    return null;
+  }
+}
+
+async function syncPushSubscription() {
+  if (!isNotifySupported() || Notification.permission !== 'granted' || storeGet('fg_notify') === 'off') {
+    updateNotifyUI(false);
+    return false;
+  }
+  const vapid = getVapidPublicKey();
+  const reg = await getSwReg();
+  if (!vapid || !reg?.pushManager || typeof PushManager === 'undefined' || !me || !sb) {
+    updateNotifyUI(false);
+    return false;
+  }
+  try {
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(vapid)
+      });
+    }
+    const json = sub.toJSON?.() || {};
+    const p256dh = json.keys?.p256dh || '';
+    const auth = json.keys?.auth || '';
+    if (sub.endpoint && p256dh && auth) {
+      await run(
+        sb.from('push_subscriptions').upsert(
+          {
+            user_id: me.id,
+            endpoint: sub.endpoint,
+            p256dh,
+            auth,
+            user_agent: (typeof navigator !== 'undefined' ? navigator.userAgent : '').slice(0, 200),
+            updated_at: new Date().toISOString()
+          },
+          { onConflict: 'endpoint' }
+        )
+      );
+      updateNotifyUI(true);
+      return true;
+    }
+  } catch { }
+  updateNotifyUI(false);
+  return false;
+}
+
+async function removePushSubscription() {
+  const reg = await getSwReg();
+  if (!reg?.pushManager) {
+    updateNotifyUI(false);
+    return;
+  }
+  try {
+    const sub = await reg.pushManager.getSubscription();
+    if (sub) {
+      const endpoint = sub.endpoint;
+      await sub.unsubscribe().catch(() => { });
+      if (endpoint && sb && me) {
+        await Promise.resolve(sb.from('push_subscriptions').delete().eq('endpoint', endpoint)).catch(() => { });
+      }
+    }
+  } catch { }
+  updateNotifyUI(false);
+}
+
+async function toggleNotifications() {
+  if (!isNotifySupported()) return;
+  if (Notification.permission === 'denied') {
+    say('Notifications are blocked in your browser site settings.', true);
+    updateNotifyUI(false);
+    return;
+  }
+  const currentlyOn = Notification.permission === 'granted' && storeGet('fg_notify') !== 'off';
+  if (currentlyOn) {
+    storeSet('fg_notify', 'off');
+    await removePushSubscription();
+    say('Notifications turned off.');
+    return;
+  }
+  const perm = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
+  if (perm !== 'granted') {
+    updateNotifyUI(false);
+    say('Notification permission was not granted.', true);
+    return;
+  }
+  storeSet('fg_notify', 'on');
+  const pushOk = await syncPushSubscription();
+  say(
+    pushOk
+      ? 'Push notifications enabled — you will get alerts even when the app is closed.'
+      : (getVapidPublicKey()
+        ? 'Live alerts enabled (Web Push subscription could not register on this browser).'
+        : 'Live alerts enabled while app is open. Add VAPID_PUBLIC_KEY in config.js and deploy send-push for closed-app alerts.')
+  );
+}
+
+async function triggerLocalNotification({ title, body, tag, tab = 'gallery', peerId = null, photoId = null, requests = false }) {
+  if (!isNotifySupported() || Notification.permission !== 'granted' || storeGet('fg_notify') === 'off') return;
+  const visible = typeof document !== 'undefined' && document.visibilityState === 'visible';
+  if (visible && !$('app')?.hidden) {
+    if (tab === 'chats' && activeTab === 'chats' && peerId && activeChatPeerId === peerId) return;
+    if (tab === 'gallery' && !photoId && !requests && activeTab === 'gallery') return;
+  }
+  const data = { url: './', tab, peerId, photoId, requests };
+  try {
+    const reg = await getSwReg();
+    if (reg?.showNotification) {
+      await reg.showNotification(title, {
+        body,
+        icon: './icons/icon-192.png',
+        badge: './icons/icon-192.png',
+        tag: tag || `fg-${Date.now()}`,
+        renotify: true,
+        data
+      });
+      return;
+    }
+    const n = new Notification(title, { body, icon: './icons/icon-192.png', tag });
+    n.onclick = () => {
+      try { window.focus?.(); } catch { }
+      handleNotificationTarget(data).catch(() => { });
+      n.close();
+    };
+  } catch { }
+}
+
+async function handleNotificationTarget(target) {
+  if (!target) return;
+  if (!family || !me || $('app')?.hidden) {
+    pendingNotifTarget = target;
+    return;
+  }
+  if (target.requests) {
+    setMenuOpen(true);
+    if ($('manageFamily')) $('manageFamily').open = true;
+    await refreshPendingRequests().catch(() => { });
+    return;
+  }
+  if (target.tab === 'chats') {
+    switchAppTab('chats');
+    if (target.peerId && names[target.peerId]) {
+      await openDmWith(target.peerId).catch(() => { });
+    }
+    return;
+  }
+  if (target.photoId) {
+    switchAppTab('gallery', false);
+    if (!galleryPhotos.some(p => p.id === target.photoId)) {
+      await loadGallery(true, true).catch(() => { });
+    }
+    if (galleryPhotos.some(p => p.id === target.photoId)) {
+      await openLightbox(target.photoId).catch(() => { });
+    }
+  }
+}
 
 function say(text, isError = false) {
   const el = $('msg');
@@ -210,9 +416,20 @@ function captureInviteFromUrl() {
   if (params.get('shared') === '1') {
     hasPendingShare = true;
   }
-  if ((code || params.has('shared')) && typeof history !== 'undefined' && typeof history.replaceState === 'function') {
+  const tab = params.get('tab');
+  const peerId = params.get('peer');
+  const photoId = params.get('photo');
+  const requests = params.get('requests') === '1';
+  if (tab || peerId || photoId || requests) {
+    pendingNotifTarget = { tab: tab || 'gallery', peerId, photoId, requests };
+  }
+  if ((code || params.has('shared') || tab || peerId || photoId || requests) && typeof history !== 'undefined' && typeof history.replaceState === 'function') {
     params.delete('invite');
     params.delete('shared');
+    params.delete('tab');
+    params.delete('peer');
+    params.delete('photo');
+    params.delete('requests');
     const rest = params.toString();
     history.replaceState(null, '', location.pathname + (rest ? '?' + rest : '') + (location.hash || ''));
   }
@@ -1228,6 +1445,58 @@ function subscribeChatRealtime() {
         }
       }
       await refreshChatList().catch(() => { });
+      if (payload.eventType === 'INSERT' && payload.new?.sender_id && payload.new.sender_id !== me?.id) {
+        const sender = names[payload.new.sender_id] || 'Family';
+        const isSnap = payload.new.kind === 'snap';
+        triggerLocalNotification({
+          title: isSnap ? `New Snap from ${sender}` : sender,
+          body: isSnap ? 'Tap to open before it expires' : (payload.new.body || 'Sent a message'),
+          tag: `fg-chat-${row.chat_id}`,
+          tab: 'chats',
+          peerId: payload.new.sender_id
+        }).catch(() => { });
+      }
+    })
+    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'photos', filter: `family_id=eq.${family.id}` }, async payload => {
+      const p = payload.new;
+      if (!p || p.owner_id === me?.id) return;
+      const owner = names[p.owner_id] || 'Family';
+      await loadGallery(true, true).catch(() => { });
+      triggerLocalNotification({
+        title: `New memory from ${owner}`,
+        body: p.caption || p.album || 'Added a new photo to the family gallery',
+        tag: `fg-photo-${p.id}`,
+        tab: 'gallery',
+        photoId: p.id
+      }).catch(() => { });
+    })
+    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'photo_comments' }, async payload => {
+      const c = payload.new;
+      if (!c || c.user_id === me?.id) return;
+      const activePhoto = activeLightboxIdx >= 0 ? galleryPhotos[activeLightboxIdx] : null;
+      if (activePhoto?.id === c.photo_id) {
+        await loadComments(activePhoto).catch(() => { });
+      }
+      const author = names[c.user_id] || 'Family';
+      triggerLocalNotification({
+        title: `${author} commented on a photo`,
+        body: c.body || 'Left a comment',
+        tag: `fg-comment-${c.photo_id}`,
+        tab: 'gallery',
+        photoId: c.photo_id
+      }).catch(() => { });
+    })
+    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'join_requests', filter: `family_id=eq.${family.id}` }, async payload => {
+      const req = payload.new;
+      if (!req || req.user_id === me?.id || family?.created_by !== me?.id) return;
+      await refreshPendingRequests().catch(() => { });
+      triggerLocalNotification({
+        title: `Join request for ${family.name || 'your family'}`,
+        body: `${req.email || 'Someone'} wants to join. Open menu to approve.`,
+        tag: `fg-join-${family.id}`,
+        tab: 'gallery',
+        requests: true
+      }).catch(() => { });
     })
     .subscribe();
 }
@@ -1949,7 +2218,13 @@ async function enterFamily(offlineBoot = null, silentCacheFirst = false, preserv
     refreshChatList().catch(() => { })
   ]);
   subscribeChatRealtime();
+  syncPushSubscription().catch(() => { });
   if (prevTab === 'chats') switchAppTab('chats', false);
+  if (pendingNotifTarget) {
+    const target = pendingNotifTarget;
+    pendingNotifTarget = null;
+    handleNotificationTarget(target).catch(() => { });
+  }
 
   if (hasPendingShare) {
     hasPendingShare = false;
@@ -3230,8 +3505,11 @@ function bindEvents() {
     await start();
   });
 
+  on($('notifyBtn'), 'click', toggleNotifications);
+
   on($('logout'), 'click', async () => {
     editingProfile = false;
+    await removePushSubscription();
     await clearMediaCache();
     try { await run(sb.auth.signOut()); } catch { await sb.auth.signOut({ scope: 'local' }); }
     await start(null);
@@ -3827,7 +4105,13 @@ function initPwa() {
   }
   if (!isNativeCap() && typeof navigator !== 'undefined' && 'serviceWorker' in navigator && typeof location !== 'undefined' && location.protocol?.startsWith('http')) {
     navigator.serviceWorker.register('./sw.js').catch(() => { });
+    navigator.serviceWorker.addEventListener?.('message', event => {
+      if (event.data?.type === 'fg_notif_open' && event.data.data) {
+        handleNotificationTarget(event.data.data).catch(() => { });
+      }
+    });
   }
+  updateNotifyUI(false);
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('beforeinstallprompt', e => {
       e.preventDefault();

@@ -119,6 +119,17 @@ create table if not exists join_requests (
   unique (family_id, user_id)
 );
 
+create table if not exists push_subscriptions (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references profiles on delete cascade,
+  endpoint text not null unique,
+  p256dh text not null,
+  auth text not null,
+  user_agent text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
 alter table messages add column if not exists max_views integer;
 alter table messages add column if not exists view_count integer not null default 0;
 do $$ begin
@@ -522,6 +533,7 @@ alter table chats enable row level security;
 alter table chat_members enable row level security;
 alter table messages enable row level security;
 alter table join_requests enable row level security;
+alter table push_subscriptions enable row level security;
 
 drop policy if exists own_profile on profiles;
 create policy own_profile on profiles for all
@@ -629,11 +641,17 @@ drop policy if exists cancel_join_request on join_requests;
 create policy cancel_join_request on join_requests for delete
   using (user_id = auth.uid() and status in ('pending', 'rejected'));
 
+drop policy if exists own_push_subs on push_subscriptions;
+create policy own_push_subs on push_subscriptions for all
+  using (user_id = auth.uid()) with check (user_id = auth.uid());
+
 do $$ begin
   if exists (select 1 from pg_publication where pubname = 'supabase_realtime') then
-    alter publication supabase_realtime add table public.messages;
+    begin alter publication supabase_realtime add table public.messages; exception when duplicate_object then null; end;
+    begin alter publication supabase_realtime add table public.photos; exception when duplicate_object then null; end;
+    begin alter publication supabase_realtime add table public.photo_comments; exception when duplicate_object then null; end;
+    begin alter publication supabase_realtime add table public.join_requests; exception when duplicate_object then null; end;
   end if;
-exception when duplicate_object then null;
 end $$;
 
 notify pgrst, 'reload schema';

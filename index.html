@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="icons/icon-192.png">
   <link rel="icon" type="image/png" href="icons/icon-192.png">
   <script>try{var t=localStorage.getItem('fg_theme')||'indigo';document.documentElement.dataset.theme=t;}catch(e){}</script>
-  <link rel="stylesheet" href="style.css?v=25">
+  <link rel="stylesheet" href="style.css?v=26">
 </head>
 
 <body>
@@ -52,6 +52,10 @@
               <button type="button" class="theme-chip" data-theme="ocean"><span class="theme-dot"
                   style="--dot:#0284c7;--dot2:#6366f1"></span>Ocean</button>
             </div>
+          </div>
+          <div id="notifyRow" class="row between notify-row">
+            <button id="notifyBtn" type="button" class="plain">Enable alerts</button>
+            <span id="notifyStatus" class="muted">Off</span>
           </div>
           <hr class="divider">
           <div id="menuFamilySection" class="stack" hidden>
@@ -469,9 +473,9 @@
     </div>
   </dialog>
 
-  <script src="vendor/supabase.min.js?v=25"></script>
-  <script src="config.js?v=25"></script>
-  <script src="app.js?v=25"></script>
+  <script src="vendor/supabase.min.js?v=26"></script>
+  <script src="config.js?v=26"></script>
+  <script src="app.js?v=26"></script>
 </body>
 
 </html>

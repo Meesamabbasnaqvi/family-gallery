@@ -299,6 +299,16 @@ h2 {
   border: 2px solid var(--dot2);
 }
 
+.notify-row {
+  padding: 2px 0;
+  gap: 8px;
+}
+
+.notify-row button {
+  padding: 6px 11px;
+  font-size: .85rem;
+}
+
 .divider {
   border: 0;
   border-top: 1px solid var(--border);

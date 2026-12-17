@@ -1,11 +1,11 @@
-const CACHE_NAME = 'family-gallery-shell-v18';
+const CACHE_NAME = 'family-gallery-shell-v19';
 const SHELL_ASSETS = [
   './',
   './index.html',
-  './style.css?v=25',
-  './vendor/supabase.min.js?v=25',
-  './config.js?v=25',
-  './app.js?v=25',
+  './style.css?v=26',
+  './vendor/supabase.min.js?v=26',
+  './config.js?v=26',
+  './app.js?v=26',
   './manifest.webmanifest',
   './icons/icon-192.png',
   './icons/icon-512.png'
@@ -98,5 +98,55 @@ self.addEventListener('fetch', event => {
         }
         return Response.error();
       })
+  );
+});
+
+self.addEventListener('push', event => {
+  let payload = {};
+  try {
+    payload = event.data ? event.data.json() : {};
+  } catch {
+    payload = { body: event.data ? event.data.text() : '' };
+  }
+  const title = payload.title || 'Family gallery';
+  const body = payload.body || 'New family update';
+  const data = {
+    url: payload.url || './',
+    tab: payload.tab || 'gallery',
+    peerId: payload.peerId || null,
+    photoId: payload.photoId || null,
+    requests: Boolean(payload.requests)
+  };
+  event.waitUntil(
+    self.registration.showNotification(title, {
+      body,
+      icon: './icons/icon-192.png',
+      badge: './icons/icon-192.png',
+      tag: payload.tag || 'family-gallery-alert',
+      renotify: true,
+      data
+    })
+  );
+});
+
+self.addEventListener('notificationclick', event => {
+  event.notification.close();
+  const data = event.notification.data || {};
+  const targetUrl = new URL(data.url || './', self.location.origin);
+  if (data.tab) targetUrl.searchParams.set('tab', data.tab);
+  if (data.peerId) targetUrl.searchParams.set('peer', data.peerId);
+  if (data.photoId) targetUrl.searchParams.set('photo', data.photoId);
+  if (data.requests) targetUrl.searchParams.set('requests', '1');
+
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clientList => {
+      for (const client of clientList) {
+        if (client.url.startsWith(self.location.origin) && 'focus' in client) {
+          client.postMessage({ type: 'fg_notif_open', data });
+          return client.focus();
+        }
+      }
+      if (self.clients.openWindow) return self.clients.openWindow(targetUrl.toString());
+    })
   );
 });
