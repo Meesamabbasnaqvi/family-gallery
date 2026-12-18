@@ -3114,15 +3114,16 @@ function closeMemberProfile() {
   syncNavHistory();
 }
 
+function isReviewableProfileSnap(m) {
+  if (!m || m.kind !== 'snap') return false;
+  const st = getSnapState(m);
+  return !st.expired && st.maxViews === null;
+}
+
 function buildSnapRowLabel(m) {
   const mine = m.sender_id === me?.id;
-  const st = getSnapState(m);
   const peerLabel = m._peerName ? ` (${mine ? 'to ' : 'from '}${m._peerName})` : '';
-  if (st.expired) return (mine ? 'Opened & expired' : 'Snap expired') + peerLabel;
-  if (!mine && st.views === 0) return `New Snap${st.maxViews === 1 ? ' (View once)' : st.maxViews ? ` (${st.maxViews}x)` : ''}${peerLabel}`;
-  if (!mine && st.left !== null) return `Replay Snap (${st.left} left)${peerLabel}`;
-  if (mine) return `${m.opened_at ? 'Opened' : 'Delivered'} Snap${peerLabel}`;
-  return `Opened Snap · View${peerLabel}`;
+  return `Saved Snap · Tap to review${peerLabel}`;
 }
 
 async function openMemberProfile(userId) {
@@ -3154,17 +3155,17 @@ async function openMemberProfile(userId) {
   }
   syncNavHistory();
 
-  // Render cached/in-memory photos for this member immediately
+  // Render cached/in-memory shared photos for this member immediately
   const renderMemberPhotos = async photos => {
     if (req !== profileReqSeq) return;
-    const list = (photos || []).slice(0, 12);
-    $('mpPhotosCount').textContent = list.length ? `${list.length} recent` : '';
+    const list = (photos || []).filter(p => p.visibility !== 'private').slice(0, 12);
+    $('mpPhotosCount').textContent = list.length ? `${list.length} shared` : '';
     const grid = $('mpPhotosGrid');
     grid.replaceChildren();
     if (!list.length) {
       grid.append(Object.assign(document.createElement('p'), {
         className: 'mp-empty',
-        textContent: 'No shared photos yet.'
+        textContent: 'No shared images yet.'
       }));
       return;
     }
@@ -3202,29 +3203,25 @@ async function openMemberProfile(userId) {
 
   const renderMemberSnaps = snaps => {
     if (req !== profileReqSeq) return;
-    const list = (snaps || []).slice(0, 12);
-    $('mpSnapsCount').textContent = list.length ? `${list.length} recent` : '';
+    const list = (snaps || []).filter(isReviewableProfileSnap).slice(0, 12);
+    $('mpSnapsCount').textContent = list.length ? `${list.length} saved` : '';
     const ul = $('mpSnapsList');
     ul.replaceChildren();
     if (!list.length) {
       ul.append(Object.assign(document.createElement('li'), {
         className: 'mp-empty',
-        textContent: isMe ? 'No recent Snaps sent yet.' : 'No recent Snaps with this member yet.'
+        textContent: 'No saved Snaps available to review yet.'
       }));
       return;
     }
     for (const m of list) {
       const li = Object.assign(document.createElement('li'), { className: 'mp-snap-item' });
-      const st = getSnapState(m);
-      const mine = m.sender_id === me?.id;
-      const unopened = !mine && st.views === 0 && !st.expired;
       const btn = Object.assign(document.createElement('button'), {
         type: 'button',
-        className: `snap-btn${st.expired ? ' consumed' : ''}${unopened ? ' unopened' : ''}`,
-        textContent: buildSnapRowLabel(m),
-        disabled: st.expired
+        className: 'snap-btn',
+        textContent: buildSnapRowLabel(m)
       });
-      if (!st.expired) on(btn, 'click', () => openSnapViewer(m));
+      on(btn, 'click', () => openSnapViewer(m));
       const time = Object.assign(document.createElement('small'), {
         textContent: m._pending ? 'Pending' : formatChatTime(m.created_at)
       });
@@ -3233,7 +3230,7 @@ async function openMemberProfile(userId) {
     }
   };
 
-  const localPhotos = galleryPhotos.filter(p => p.owner_id === userId);
+  const localPhotos = galleryPhotos.filter(p => p.owner_id === userId && p.visibility !== 'private');
   await renderMemberPhotos(localPhotos);
 
   const cachedSnaps = [];
@@ -3242,7 +3239,7 @@ async function openMemberProfile(userId) {
       if (!peer.chatId) continue;
       const cached = await cacheGetMeta(`chatThread:${me.id}:${peer.chatId}`);
       for (const m of cached?.messages || []) {
-        if (m.kind === 'snap' && m.sender_id === me.id) {
+        if (m.sender_id === me.id && isReviewableProfileSnap(m)) {
           cachedSnaps.push({ ...m, _peerName: peer.name });
         }
       }
@@ -3252,7 +3249,7 @@ async function openMemberProfile(userId) {
     if (peerEntry?.chatId) {
       const cached = await cacheGetMeta(`chatThread:${me.id}:${peerEntry.chatId}`);
       for (const m of cached?.messages || []) {
-        if (m.kind === 'snap') cachedSnaps.push(m);
+        if (isReviewableProfileSnap(m)) cachedSnaps.push(m);
       }
     }
   }
@@ -3261,7 +3258,7 @@ async function openMemberProfile(userId) {
 
   if (isAppOffline()) return;
 
-  // Refresh latest photos and Snaps from Supabase in parallel
+  // Refresh latest shared photos and saved (non-expiring) Snaps from Supabase in parallel
   try {
     const cols = 'id, owner_id, file_key, thumb_key, media_type, caption, album, taken_at, created_at, visibility';
     const photosPromise = run(
@@ -3269,6 +3266,7 @@ async function openMemberProfile(userId) {
         .select(cols)
         .eq('family_id', family.id)
         .eq('owner_id', userId)
+        .neq('visibility', 'private')
         .order('created_at', { ascending: false })
         .order('id', { ascending: false })
         .limit(12)
@@ -3283,6 +3281,9 @@ async function openMemberProfile(userId) {
             .in('chat_id', cids)
             .eq('kind', 'snap')
             .eq('sender_id', me.id)
+            .eq('consumed', false)
+            .eq('view_once', false)
+            .is('max_views', null)
             .order('created_at', { ascending: false })
             .limit(12)
         ).then(rows => (rows || []).map(r => ({
@@ -3298,6 +3299,9 @@ async function openMemberProfile(userId) {
             .select('id, chat_id, sender_id, kind, file_key, view_once, max_views, view_count, opened_at, consumed, created_at')
             .eq('chat_id', peerChatId)
             .eq('kind', 'snap')
+            .eq('consumed', false)
+            .eq('view_once', false)
+            .is('max_views', null)
             .order('created_at', { ascending: false })
             .limit(12)
         );
