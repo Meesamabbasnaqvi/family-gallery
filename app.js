@@ -1617,6 +1617,7 @@ function isNetworkError(err) {
 
 function hideAllViews() {
   $('auth').hidden = $('recovery').hidden = $('profile').hidden = $('setup').hidden = $('app').hidden = $('offlineView').hidden = true;
+  if (typeof document !== 'undefined') document.body?.classList?.remove?.('in-chat-thread');
 }
 
 function showOfflineScreen(bodyText = 'Connect to the internet to sign in or load new photos.') {

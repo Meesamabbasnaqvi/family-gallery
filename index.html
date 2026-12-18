@@ -3,7 +3,8 @@
 
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="viewport"
+    content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <meta name="theme-color" content="#4f46e5">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -11,8 +12,8 @@
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="apple-touch-icon" href="icons/icon-192.png">
   <link rel="icon" type="image/png" href="icons/icon-192.png">
-  <script>try{var t=localStorage.getItem('fg_theme')||'indigo';document.documentElement.dataset.theme=t;}catch(e){}</script>
-  <link rel="stylesheet" href="style.css?v=32">
+  <script>try { var t = localStorage.getItem('fg_theme') || 'indigo'; document.documentElement.dataset.theme = t; } catch (e) { }</script>
+  <link rel="stylesheet" href="style.css?v=33">
 </head>
 
 <body>
@@ -20,6 +21,7 @@
     <div class="row">
       <h1>Family gallery</h1>
       <span id="familyBadge" class="muted"></span>
+
     </div>
     <div class="row header-actions">
       <button id="themeQuickBtn" type="button" class="plain header-icon-btn" title="Switch color theme"
@@ -30,8 +32,10 @@
           <circle cx="17.5" cy="10.5" r="1.5" fill="currentColor" stroke="none" />
           <circle cx="8.5" cy="7.5" r="1.5" fill="currentColor" stroke="none" />
           <circle cx="6.5" cy="12.5" r="1.5" fill="currentColor" stroke="none" />
-          <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.9 0 1.6-.7 1.6-1.6 0-.4-.2-.8-.4-1.1-.3-.3-.4-.7-.4-1.1 0-.9.7-1.6 1.6-1.6H16c3.3 0 6-2.7 6-6 0-5.2-4.5-8.6-10-8.6Z" />
+          <path
+            d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.9 0 1.6-.7 1.6-1.6 0-.4-.2-.8-.4-1.1-.3-.3-.4-.7-.4-1.1 0-.9.7-1.6 1.6-1.6H16c3.3 0 6-2.7 6-6 0-5.2-4.5-8.6-10-8.6Z" />
         </svg>
+
       </button>
       <div class="menu-wrap">
         <button id="menuBtn" type="button" class="plain menu-btn" aria-expanded="false" aria-controls="menuPanel"
@@ -51,36 +55,38 @@
                   style="--dot:#e04f33;--dot2:#3730a3"></span>Sunset</button>
               <button type="button" class="theme-chip" data-theme="ocean"><span class="theme-dot"
                   style="--dot:#0284c7;--dot2:#6366f1"></span>Ocean</button>
+              </h1>
             </div>
           </div>
           <div id="notifyRow" class="row between notify-row">
             <button id="notifyBtn" type="button" class="plain">Enable alerts</button>
             <span id="notifyStatus" class="muted">Off</span>
           </div>
+
           <hr class="divider">
           <div id="menuFamilySection" class="stack" hidden>
-          <strong id="familyTitle"></strong>
-          <div class="row">
-            <button id="copyInvite" type="button" class="plain">Copy invite link</button>
-            <button id="copyInviteCode" type="button" class="plain">Copy code</button>
-          </div>
-          <select id="familySelect" aria-label="Switch family" hidden></select>
-          <p id="invite" class="muted"></p>
-          <details id="manageFamily">
-            <summary id="manageFamilySummary">Family members &amp; settings</summary>
-            <div id="pendingRequestsWrap" class="stack" hidden>
-              <strong>Pending join requests</strong>
-              <ul id="pendingRequestsList" class="req-list"></ul>
-            </div>
-            <ul id="memberList"></ul>
+            <strong id="familyTitle"></strong>
             <div class="row">
-              <button id="rotateInvite" type="button" class="plain" hidden>New invite code</button>
-              <button id="leaveFamily" type="button" class="plain danger" hidden>Leave family</button>
+              <button id="copyInvite" type="button" class="plain">Copy invite link</button>
+              <button id="copyInviteCode" type="button" class="plain">Copy code</button>
             </div>
-          </details>
-          <button id="switchFamilyBtn" type="button" class="plain" hidden>+ Join or create family</button>
-          <hr class="divider">
-        </div>
+            <select id="familySelect" aria-label="Switch family" hidden></select>
+            <p id="invite" class="muted"></p>
+            <details id="manageFamily">
+              <summary id="manageFamilySummary">Family members &amp; settings</summary>
+              <div id="pendingRequestsWrap" class="stack" hidden>
+                <strong>Pending join requests</strong>
+                <ul id="pendingRequestsList" class="req-list"></ul>
+              </div>
+              <ul id="memberList"></ul>
+              <div class="row">
+                <button id="rotateInvite" type="button" class="plain" hidden>New invite code</button>
+                <button id="leaveFamily" type="button" class="plain danger" hidden>Leave family</button>
+              </div>
+            </details>
+            <button id="switchFamilyBtn" type="button" class="plain" hidden>+ Join or create family</button>
+            <hr class="divider">
+          </div>
           <div class="row between">
             <button id="editProfileBtn" type="button" class="plain" hidden></button>
             <button id="installBtn" type="button" class="plain" hidden>Install app</button>
@@ -283,7 +289,8 @@
       <div class="row lb-actions">
         <button id="lbLike" type="button" class="plain"></button>
         <button id="lbZoomBtn" type="button" class="plain">Zoom</button>
-        <button id="lbDetailsBtn" type="button" class="plain" aria-expanded="false">Details <span id="lbCommentCount" class="lb-count"></span></button>
+        <button id="lbDetailsBtn" type="button" class="plain" aria-expanded="false">Details <span id="lbCommentCount"
+            class="lb-count"></span></button>
       </div>
       <div class="row lb-actions">
         <button id="lbDownload" type="button" class="plain">Download</button>
@@ -514,9 +521,9 @@
     </div>
   </dialog>
 
-  <script src="vendor/supabase.min.js?v=32"></script>
-  <script src="config.js?v=32"></script>
-  <script src="app.js?v=32"></script>
+  <script src="vendor/supabase.min.js?v=33"></script>
+  <script src="config.js?v=33"></script>
+  <script src="app.js?v=33"></script>
 </body>
 
 </html>

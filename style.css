@@ -1697,7 +1697,8 @@ dialog.slideshow-dialog::backdrop {
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  height: clamp(460px, 70dvh, 720px);
+  height: calc(100dvh - 142px);
+  min-height: 440px;
 }
 
 .chat-list-head {
@@ -1982,7 +1983,12 @@ dialog.slideshow-dialog::backdrop {
   }
 
   body.in-chat-thread {
-    padding-bottom: calc(10px + env(safe-area-inset-bottom));
+    padding: 0;
+    overflow: hidden;
+  }
+
+  body.in-chat-thread header {
+    display: none;
   }
 
   .card {
@@ -2064,6 +2070,19 @@ dialog.slideshow-dialog::backdrop {
     display: none;
   }
 
+  .chat-shell.in-thread .chat-thread-pane {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    height: 100dvh;
+    max-height: none;
+    z-index: 29;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+
   .chat-shell:not(.in-thread) .chat-thread-pane {
     display: none;
   }
@@ -2075,7 +2094,11 @@ dialog.slideshow-dialog::backdrop {
   }
 
   .chat-head {
-    padding: 10px 11px;
+    padding: max(10px, env(safe-area-inset-top)) 12px 10px;
+  }
+
+  .chat-compose {
+    padding: 10px 12px max(10px, env(safe-area-inset-bottom));
   }
 
   .chat-head button {
