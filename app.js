@@ -821,6 +821,80 @@ function getSnapState(m) {
   return { mine, maxViews, views, left, expired };
 }
 
+let navDepth = 0;
+let handlingPop = false;
+let skipNextPop = 0;
+
+function getDesiredNavDepth() {
+  if (!$('app') || $('app').hidden) {
+    if (!$('setup')?.hidden && !$('cancelSetup')?.hidden) return 1;
+    if (!$('profile')?.hidden && !$('cancelProfile')?.hidden) return 1;
+    return 0;
+  }
+  let d = 0;
+  if (activeTab === 'chats') {
+    d = $('chatsView')?.classList.contains('in-thread') ? 2 : 1;
+  }
+  if ($('lightbox')?.open) d += ($('lbDrawer') && !$('lbDrawer').hidden) ? 2 : 1;
+  else if ($('slideshowDialog')?.open) d += 1;
+  else if ($('uploadDialog')?.open) d += 1;
+  else if (!$('menuPanel')?.hidden) d += 1;
+  if ($('cameraDialog')?.open) d += 1;
+  if ($('snapDialog')?.open) d += 1;
+  return d;
+}
+
+function syncNavHistory() {
+  if (handlingPop || typeof history === 'undefined' || typeof history.pushState !== 'function') return;
+  const target = getDesiredNavDepth();
+  if (target > navDepth) {
+    while (navDepth < target) {
+      navDepth++;
+      history.pushState({ fgDepth: navDepth }, '');
+    }
+  } else if (target < navDepth) {
+    const diff = navDepth - target;
+    navDepth = target;
+    if (typeof history.go === 'function') {
+      skipNextPop++;
+      history.go(-diff);
+    }
+  }
+}
+
+function handleBackAction() {
+  if ($('snapDialog')?.open) { closeSnapViewer(); return true; }
+  if ($('cameraDialog')?.open) { closeCamera(); return true; }
+  if ($('slideshowDialog')?.open) { closeSlideshow(); return true; }
+  if ($('uploadDialog')?.open) { closeUploadDialog(); return true; }
+  if ($('lightbox')?.open) {
+    if ($('lbDrawer') && !$('lbDrawer').hidden) setLbDrawerOpen(false);
+    else closeLightbox();
+    return true;
+  }
+  if (!$('menuPanel')?.hidden) { setMenuOpen(false); return true; }
+  if (!$('setup')?.hidden && !$('cancelSetup')?.hidden) {
+    hideAllViews();
+    $('app').hidden = false;
+    return true;
+  }
+  if (!$('profile')?.hidden && !$('cancelProfile')?.hidden) {
+    editingProfile = false;
+    hideAllViews();
+    $('app').hidden = false;
+    return true;
+  }
+  if ($('app') && !$('app').hidden && activeTab === 'chats') {
+    if ($('chatsView')?.classList.contains('in-thread')) {
+      setChatThreadOpen(false);
+      return true;
+    }
+    switchAppTab('gallery', false);
+    return true;
+  }
+  return false;
+}
+
 function closeSnapViewer() {
   clearSnapTimer();
   const closing = activeSnapMsg;
@@ -848,12 +922,14 @@ function closeSnapViewer() {
   } else if (closing) {
     renderChatMessages();
   }
+  syncNavHistory();
 }
 
 function setChatThreadOpen(open) {
   const isOpen = Boolean(open);
   $('chatsView').classList.toggle('in-thread', isOpen);
   if (typeof document !== 'undefined') document.body?.classList?.toggle?.('in-chat-thread', isOpen);
+  syncNavHistory();
 }
 
 function switchAppTab(tab, reload = true) {
@@ -868,6 +944,7 @@ function switchAppTab(tab, reload = true) {
   } else if (isChats && activeChatPeerId && $('chatsView').classList.contains('in-thread')) {
     if (typeof document !== 'undefined') document.body?.classList?.add?.('in-chat-thread');
   }
+  syncNavHistory();
   if (isChats && reload && family && me) {
     refreshChatList().catch(err => say(err?.message || 'Failed to load chats.', true));
   }
@@ -1225,6 +1302,7 @@ async function showLocalSnapIfPresent(msg) {
     if (typeof dlg.showModal === 'function') dlg.showModal();
     else dlg.open = true;
   }
+  syncNavHistory();
   return true;
 }
 
@@ -1347,6 +1425,7 @@ async function openSnapViewer(msg) {
     if (typeof dlg.showModal === 'function') dlg.showModal();
     else dlg.open = true;
   }
+  syncNavHistory();
   if (activeChatId) await markChatRead(activeChatId).catch(() => { });
   await refreshChatList().catch(() => { });
 }
@@ -1547,9 +1626,18 @@ function showOfflineScreen(bodyText = 'Connect to the internet to sign in or loa
 function setMenuOpen(open) {
   $('menuPanel').hidden = !open;
   $('menuBtn').setAttribute('aria-expanded', String(Boolean(open)));
+  syncNavHistory();
 }
 
 let lbZoom = { scale: 1, x: 0, y: 0 };
+
+function isLbPhotoVisible() {
+  const dlg = $('lightbox');
+  const stage = $('lbStage');
+  if (!dlg?.open || !stage || !$('lbDrawer')?.hidden) return false;
+  const img = stage.querySelector?.('img');
+  return Boolean(img && !img.hidden);
+}
 
 function clampLbPan(scale, x, y) {
   if (scale <= 1) return { x: 0, y: 0 };
@@ -1579,6 +1667,7 @@ function resetLbZoom() {
 }
 
 function toggleLbZoom(clientX = null, clientY = null) {
+  if (!isLbPhotoVisible()) return;
   const img = $('lbStage')?.querySelector?.('img');
   if (!img) return;
   if (lbZoom.scale > 1) {
@@ -1602,6 +1691,8 @@ function setLbDrawerOpen(open) {
   const isOpen = Boolean(open);
   if ($('lbDrawer')) $('lbDrawer').hidden = !isOpen;
   $('lbDetailsBtn')?.setAttribute('aria-expanded', String(isOpen));
+  if (isOpen) resetLbZoom();
+  if ($('lightbox')?.open) syncNavHistory();
 }
 
 function closeLightbox() {
@@ -1612,6 +1703,7 @@ function closeLightbox() {
   $('lbStage').replaceChildren();
   if (dlg.open && typeof dlg.close === 'function') dlg.close();
   else dlg.open = false;
+  syncNavHistory();
 }
 
 function openUploadDialog() {
@@ -1620,12 +1712,14 @@ function openUploadDialog() {
     if (typeof dlg.showModal === 'function') dlg.showModal();
     else dlg.open = true;
   }
+  syncNavHistory();
 }
 
 function closeUploadDialog() {
   const dlg = $('uploadDialog');
   if (dlg.open && typeof dlg.close === 'function') dlg.close();
   else dlg.open = false;
+  syncNavHistory();
 }
 
 function clearSlideshowTimer() {
@@ -1645,6 +1739,7 @@ function closeSlideshow() {
   const dlg = $('slideshowDialog');
   if (dlg.open && typeof dlg.close === 'function') dlg.close();
   else dlg.open = false;
+  syncNavHistory();
 }
 
 function buildSlideshowOrder(keepPhotoId = null) {
@@ -1749,6 +1844,7 @@ function openSlideshow() {
     if (typeof dlg.showModal === 'function') dlg.showModal();
     else dlg.open = true;
   }
+  syncNavHistory();
   renderSlide(0);
 }
 
@@ -1941,6 +2037,7 @@ function closeCamera() {
   const dlg = $('cameraDialog');
   if (dlg.open && typeof dlg.close === 'function') dlg.close();
   else dlg.open = false;
+  syncNavHistory();
 }
 
 async function startCamera(opts = null) {
@@ -1979,6 +2076,7 @@ async function startCamera(opts = null) {
     if (typeof dlg.showModal === 'function') dlg.showModal();
     else dlg.open = true;
   }
+  syncNavHistory();
 
   try {
     camStream = await navigator.mediaDevices.getUserMedia({
@@ -2989,6 +3087,8 @@ async function openLightbox(photoId) {
   }
   resetLbZoom();
   setLbDrawerOpen(false);
+  if ($('lbZoomBtn')) $('lbZoomBtn').hidden = photo.media_type !== 'image';
+  syncNavHistory();
 
   $('lbTitle').textContent = `${idx + 1} of ${galleryPhotos.length}`;
   $('lbPrev').disabled = idx <= 0;
@@ -3032,10 +3132,12 @@ async function openLightbox(photoId) {
   const renderLightboxMedia = url => {
     if (activeLightboxIdx !== idx) return;
     if (!url) {
+      if ($('lbZoomBtn')) $('lbZoomBtn').hidden = true;
       $('lbStage').replaceChildren(makeUnavailableBox('Media unavailable'));
       return;
     }
     if (photo.media_type === 'video') {
+      if ($('lbZoomBtn')) $('lbZoomBtn').hidden = true;
       const video = Object.assign(document.createElement('video'), {
         src: url,
         controls: true,
@@ -3044,6 +3146,7 @@ async function openLightbox(photoId) {
       $('lbStage').replaceChildren(video);
       return;
     }
+    if ($('lbZoomBtn')) $('lbZoomBtn').hidden = false;
     const existingImg = $('lbStage').querySelector('img');
     if (existingImg) {
       if (existingImg.src !== url) existingImg.src = url;
@@ -3064,6 +3167,7 @@ async function openLightbox(photoId) {
           return;
         }
       }
+      if ($('lbZoomBtn')) $('lbZoomBtn').hidden = true;
       img.replaceWith(makeUnavailableBox('Media unavailable'));
     });
     $('lbStage').replaceChildren(img);
@@ -3522,12 +3626,14 @@ function bindEvents() {
     hideAllViews();
     $('cancelSetup').hidden = !families.length;
     $('setup').hidden = false;
+    syncNavHistory();
     refreshMyPendingRequests().catch(() => { });
   });
 
   on($('cancelSetup'), 'click', () => {
     hideAllViews();
     $('app').hidden = false;
+    syncNavHistory();
   });
 
   $('familySelect').addEventListener('change', async e => {
@@ -3884,7 +3990,7 @@ function bindEvents() {
     if (e.target === $('lbStage') && $('lbDrawer') && !$('lbDrawer').hidden) setLbDrawerOpen(false);
   });
   $('lbStage').addEventListener('dblclick', e => {
-    if ($('lbStage').querySelector?.('img')) toggleLbZoom(e.clientX, e.clientY);
+    if (isLbPhotoVisible()) toggleLbZoom(e.clientX, e.clientY);
   });
 
   let lbPinchDist = 0;
@@ -3892,8 +3998,7 @@ function bindEvents() {
   let lbPanStart = null;
   let lbLastTapAt = 0;
   $('lbStage').addEventListener('touchstart', e => {
-    const img = $('lbStage').querySelector?.('img');
-    if (!img) return;
+    if (!isLbPhotoVisible()) return;
     if (e.touches?.length === 2) {
       const [a, b] = e.touches;
       lbPinchDist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
@@ -3917,7 +4022,7 @@ function bindEvents() {
   }, { passive: false });
   $('lbStage').addEventListener('touchmove', e => {
     const img = $('lbStage').querySelector?.('img');
-    if (!img) return;
+    if (!img || !isLbPhotoVisible()) return;
     if (e.touches?.length === 2 && lbPinchDist > 0) {
       e.preventDefault?.();
       const [a, b] = e.touches;
@@ -3947,12 +4052,12 @@ function bindEvents() {
     }
   });
   $('lbStage').addEventListener('mousedown', e => {
-    if (lbZoom.scale <= 1 || !$('lbStage').querySelector?.('img')) return;
+    if (lbZoom.scale <= 1 || !isLbPhotoVisible()) return;
     e.preventDefault?.();
     lbPanStart = { x: e.clientX - lbZoom.x, y: e.clientY - lbZoom.y };
   });
   $('lbStage').addEventListener('mousemove', e => {
-    if (!lbPanStart || lbZoom.scale <= 1) return;
+    if (!lbPanStart || lbZoom.scale <= 1 || !isLbPhotoVisible()) return;
     const img = $('lbStage').querySelector?.('img');
     if (!img) return;
     const clamped = clampLbPan(lbZoom.scale, e.clientX - lbPanStart.x, e.clientY - lbPanStart.y);
@@ -4231,6 +4336,36 @@ function bindEvents() {
       }
     }, 5 * 60 * 1000);
   }
+
+  // Prevent browser pinch-zoom everywhere unless a photo is visibly open inside #lbStage
+  const allowStagePinch = target => isLbPhotoVisible() && Boolean(target?.closest?.('#lbStage'));
+  document.addEventListener('touchmove', e => {
+    if (e.touches?.length > 1 && !allowStagePinch(e.target)) e.preventDefault?.();
+  }, { passive: false });
+  for (const evt of ['gesturestart', 'gesturechange', 'gestureend']) {
+    document.addEventListener(evt, e => {
+      if (!allowStagePinch(e.target)) e.preventDefault?.();
+    }, { passive: false });
+  }
+  document.addEventListener('wheel', e => {
+    if (e.ctrlKey && !allowStagePinch(e.target)) e.preventDefault?.();
+  }, { passive: false });
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('popstate', e => {
+      if (skipNextPop > 0) {
+        skipNextPop--;
+        return;
+      }
+      handlingPop = true;
+      try {
+        handleBackAction();
+        navDepth = typeof e?.state?.fgDepth === 'number' ? e.state.fgDepth : getDesiredNavDepth();
+      } finally {
+        handlingPop = false;
+      }
+    });
+  }
 }
 
 function initPwa() {
@@ -4303,6 +4438,9 @@ function init() {
 
     sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
     captureInviteFromUrl();
+    if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
+      try { history.replaceState({ fgDepth: 0 }, ''); } catch { }
+    }
     bindEvents();
 
     sb.auth.onAuthStateChange((event, session) => {

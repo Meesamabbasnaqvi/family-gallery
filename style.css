@@ -109,6 +109,7 @@
 
 * {
   box-sizing: border-box;
+  touch-action: pan-x pan-y;
 }
 
 [hidden] {
@@ -116,7 +117,7 @@
 }
 
 html {
-  touch-action: manipulation;
+  touch-action: pan-x pan-y;
   overscroll-behavior: contain;
 }
 
@@ -130,7 +131,7 @@ body {
   min-height: 100dvh;
   overflow-x: clip;
   overscroll-behavior-y: contain;
-  touch-action: pan-y;
+  touch-action: pan-x pan-y;
   -webkit-tap-highlight-color: transparent;
   transition: background-color .18s ease, color .18s ease;
 }
@@ -770,6 +771,10 @@ dialog#uploadDialog::backdrop {
   padding: 4px;
   touch-action: none;
   user-select: none;
+}
+
+.lb-stage * {
+  touch-action: none;
 }
 
 .lb-stage img,
@@ -1661,6 +1666,8 @@ dialog.slideshow-dialog::backdrop {
   min-width: 0;
   background: var(--surface-muted);
   overflow-y: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1774,6 +1781,13 @@ dialog.slideshow-dialog::backdrop {
 }
 
 @media (max-width: 720px) {
+
+  input,
+  select,
+  textarea {
+    font-size: 16px;
+  }
+
   body {
     padding: max(10px, env(safe-area-inset-top)) 12px calc(82px + env(safe-area-inset-bottom));
   }

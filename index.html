@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="icons/icon-192.png">
   <link rel="icon" type="image/png" href="icons/icon-192.png">
   <script>try{var t=localStorage.getItem('fg_theme')||'indigo';document.documentElement.dataset.theme=t;}catch(e){}</script>
-  <link rel="stylesheet" href="style.css?v=28">
+  <link rel="stylesheet" href="style.css?v=30">
 </head>
 
 <body>
@@ -83,7 +83,6 @@
         </div>
           <div class="row between">
             <button id="editProfileBtn" type="button" class="plain" hidden></button>
-            <button id="refreshBtn" type="button" class="plain" title="Check for new photos">Refresh</button>
             <button id="installBtn" type="button" class="plain" hidden>Install app</button>
             <button id="logout" type="button" class="plain danger" hidden>Log out</button>
           </div>
@@ -188,6 +187,7 @@
           <span id="photoCount" class="muted"></span>
         </div>
         <div class="row filter-actions">
+          <button id="refreshBtn" type="button" class="plain" title="Check for new photos">Sync</button>
           <button id="slideshowBtn" type="button" class="plain" hidden>Slideshow</button>
           <button id="openUploadBtn" type="button" class="add-btn">+ Add</button>
         </div>
@@ -480,9 +480,9 @@
     </div>
   </dialog>
 
-  <script src="vendor/supabase.min.js?v=28"></script>
-  <script src="config.js?v=28"></script>
-  <script src="app.js?v=28"></script>
+  <script src="vendor/supabase.min.js?v=30"></script>
+  <script src="config.js?v=30"></script>
+  <script src="app.js?v=30"></script>
 </body>
 
 </html>
