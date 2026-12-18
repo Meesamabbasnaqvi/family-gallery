@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="icons/icon-192.png">
   <link rel="icon" type="image/png" href="icons/icon-192.png">
   <script>try{var t=localStorage.getItem('fg_theme')||'indigo';document.documentElement.dataset.theme=t;}catch(e){}</script>
-  <link rel="stylesheet" href="style.css?v=30">
+  <link rel="stylesheet" href="style.css?v=31">
 </head>
 
 <body>
@@ -212,8 +212,10 @@
             <div class="row chat-head-peer">
               <button id="chatBackBtn" type="button" class="plain mobile-only"
                 aria-label="Back to chats">&larr;</button>
-              <span id="chatPeerAvatar" class="chat-avatar chat-avatar-sm" aria-hidden="true"></span>
-              <strong id="chatPeerName"></strong>
+              <button id="chatPeerProfileBtn" type="button" class="plain chat-peer-btn" title="View profile">
+                <span id="chatPeerAvatar" class="chat-avatar chat-avatar-sm" aria-hidden="true"></span>
+                <strong id="chatPeerName"></strong>
+              </button>
             </div>
             <div class="row chat-head-actions">
               <button id="chatDeleteBtn" type="button" class="plain danger" aria-label="Delete chat">Delete</button>
@@ -480,9 +482,41 @@
     </div>
   </dialog>
 
-  <script src="vendor/supabase.min.js?v=30"></script>
-  <script src="config.js?v=30"></script>
-  <script src="app.js?v=30"></script>
+  <dialog id="memberProfileDialog" class="mp-dialog">
+    <div class="lb-head row between mp-head">
+      <div class="row mp-ident">
+        <span id="mpAvatar" class="mp-avatar" aria-hidden="true"></span>
+        <div class="mp-ident-text">
+          <h2 id="mpName"></h2>
+          <span id="mpRole" class="muted"></span>
+        </div>
+      </div>
+      <button id="mpClose" type="button" class="plain" aria-label="Close">&times;</button>
+    </div>
+    <div id="mpActions" class="row mp-actions">
+      <button id="mpMsgBtn" type="button">Message</button>
+      <button id="mpSnapBtn" type="button" class="chat-snap-btn">Send Snap</button>
+      <button id="mpEditNameBtn" type="button" class="plain" hidden>Edit display name</button>
+    </div>
+    <div class="mp-section">
+      <div class="row between mp-section-head">
+        <strong>Recent photos</strong>
+        <span id="mpPhotosCount" class="muted"></span>
+      </div>
+      <div id="mpPhotosGrid" class="mp-photos-grid"></div>
+    </div>
+    <div class="mp-section">
+      <div class="row between mp-section-head">
+        <strong>Recent Snaps</strong>
+        <span id="mpSnapsCount" class="muted"></span>
+      </div>
+      <ul id="mpSnapsList" class="mp-snaps-list"></ul>
+    </div>
+  </dialog>
+
+  <script src="vendor/supabase.min.js?v=31"></script>
+  <script src="config.js?v=31"></script>
+  <script src="app.js?v=31"></script>
 </body>
 
 </html>

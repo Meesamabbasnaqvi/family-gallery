@@ -835,6 +835,7 @@ function getDesiredNavDepth() {
   if (activeTab === 'chats') {
     d = $('chatsView')?.classList.contains('in-thread') ? 2 : 1;
   }
+  if ($('memberProfileDialog')?.open) d += 1;
   if ($('lightbox')?.open) d += ($('lbDrawer') && !$('lbDrawer').hidden) ? 2 : 1;
   else if ($('slideshowDialog')?.open) d += 1;
   else if ($('uploadDialog')?.open) d += 1;
@@ -872,6 +873,7 @@ function handleBackAction() {
     else closeLightbox();
     return true;
   }
+  if ($('memberProfileDialog')?.open) { closeMemberProfile(); return true; }
   if (!$('menuPanel')?.hidden) { setMenuOpen(false); return true; }
   if (!$('setup')?.hidden && !$('cancelSetup')?.hidden) {
     hideAllViews();
@@ -2236,7 +2238,20 @@ function renderMembersSection(members) {
     const tags = [];
     if (m.user_id === me.id) tags.push('you');
     if (m.user_id === family.created_by) tags.push('creator');
-    li.append(tags.length ? `${name} (${tags.join(', ')})` : name);
+    const labelText = tags.length ? `${name} (${tags.join(', ')})` : name;
+    const profileBtn = Object.assign(document.createElement('button'), {
+      type: 'button',
+      className: 'member-link plain',
+      ariaLabel: `View ${name} profile`
+    });
+    const avatar = Object.assign(document.createElement('span'), {
+      className: 'chat-avatar chat-avatar-sm',
+      textContent: name.trim().charAt(0).toUpperCase() || '?'
+    });
+    avatar.setAttribute('aria-hidden', 'true');
+    profileBtn.append(avatar, Object.assign(document.createElement('span'), { textContent: labelText }));
+    on(profileBtn, 'click', () => openMemberProfile(m.user_id));
+    li.append(profileBtn);
 
     if (isAdmin && m.user_id !== me.id) {
       const btn = Object.assign(document.createElement('button'), {
@@ -2624,8 +2639,20 @@ function updateTileCaption(figure, photo) {
   top.className = 'cap-top';
   const mine = photo.owner_id === me.id;
   const who = { private: 'Only me', family: 'Family', selected: 'Selected' }[photo.visibility] || 'Shared';
-  const left = document.createElement('span');
-  left.textContent = mine ? who : 'From ' + (names[photo.owner_id] || 'family');
+  let left;
+  if (mine) {
+    left = Object.assign(document.createElement('span'), { textContent: who });
+  } else {
+    left = Object.assign(document.createElement('button'), {
+      type: 'button',
+      className: 'tile-author plain',
+      textContent: 'From ' + (names[photo.owner_id] || 'family')
+    });
+    left.addEventListener('click', e => {
+      e.stopPropagation?.();
+      openMemberProfile(photo.owner_id);
+    });
+  }
 
   const react = reactionState.get(photo.id);
   const right = document.createElement('span');
@@ -3072,6 +3099,219 @@ async function loadComments(photo) {
     list.append(li);
   }
   list.scrollTop = list.scrollHeight;
+}
+
+let activeProfileUid = null;
+let profileReqSeq = 0;
+
+function closeMemberProfile() {
+  activeProfileUid = null;
+  profileReqSeq++;
+  const dlg = $('memberProfileDialog');
+  if (!dlg) return;
+  if (dlg.open && typeof dlg.close === 'function') dlg.close();
+  else dlg.open = false;
+  syncNavHistory();
+}
+
+function buildSnapRowLabel(m) {
+  const mine = m.sender_id === me?.id;
+  const st = getSnapState(m);
+  const peerLabel = m._peerName ? ` (${mine ? 'to ' : 'from '}${m._peerName})` : '';
+  if (st.expired) return (mine ? 'Opened & expired' : 'Snap expired') + peerLabel;
+  if (!mine && st.views === 0) return `New Snap${st.maxViews === 1 ? ' (View once)' : st.maxViews ? ` (${st.maxViews}x)` : ''}${peerLabel}`;
+  if (!mine && st.left !== null) return `Replay Snap (${st.left} left)${peerLabel}`;
+  if (mine) return `${m.opened_at ? 'Opened' : 'Delivered'} Snap${peerLabel}`;
+  return `Opened Snap · View${peerLabel}`;
+}
+
+async function openMemberProfile(userId) {
+  if (!family || !me || !userId) return;
+  const dlg = $('memberProfileDialog');
+  if (!dlg) return;
+  if (!$('menuPanel').hidden) setMenuOpen(false);
+
+  const req = ++profileReqSeq;
+  activeProfileUid = userId;
+  const isMe = userId === me.id;
+  const displayName = isMe ? (myProfile?.name || names[userId] || 'You') : (names[userId] || 'Member');
+  const isCreator = family.created_by === userId;
+  const roleParts = [];
+  if (isMe) roleParts.push('You');
+  if (isCreator) roleParts.push('Family creator');
+  if (!roleParts.length) roleParts.push('Family member');
+
+  $('mpAvatar').textContent = displayName.trim().charAt(0).toUpperCase() || '?';
+  $('mpName').textContent = displayName;
+  $('mpRole').textContent = roleParts.join(' · ');
+  $('mpMsgBtn').hidden = isMe;
+  $('mpSnapBtn').hidden = isMe;
+  $('mpEditNameBtn').hidden = !isMe;
+
+  if (!dlg.open) {
+    if (typeof dlg.showModal === 'function') dlg.showModal();
+    else dlg.open = true;
+  }
+  syncNavHistory();
+
+  // Render cached/in-memory photos for this member immediately
+  const renderMemberPhotos = async photos => {
+    if (req !== profileReqSeq) return;
+    const list = (photos || []).slice(0, 12);
+    $('mpPhotosCount').textContent = list.length ? `${list.length} recent` : '';
+    const grid = $('mpPhotosGrid');
+    grid.replaceChildren();
+    if (!list.length) {
+      grid.append(Object.assign(document.createElement('p'), {
+        className: 'mp-empty',
+        textContent: 'No shared photos yet.'
+      }));
+      return;
+    }
+    const urlMap = await resolveGridUrls(list);
+    if (req !== profileReqSeq) return;
+    for (const p of list) {
+      const keyUsed = p.thumb_key && urlMap.get(p.thumb_key)
+        ? p.thumb_key
+        : (p.media_type === 'image' ? p.file_key : null);
+      const url = keyUsed ? urlMap.get(keyUsed) : null;
+      const btn = Object.assign(document.createElement('button'), {
+        type: 'button',
+        className: 'mp-photo-btn',
+        ariaLabel: p.caption || 'Open photo'
+      });
+      if (url) {
+        btn.append(Object.assign(document.createElement('img'), {
+          src: url,
+          alt: p.caption || 'Family photo',
+          loading: 'lazy'
+        }));
+      } else {
+        btn.append(makeUnavailableBox(p.media_type === 'video' ? 'Video' : 'Photo'));
+      }
+      if (p.media_type === 'video') {
+        btn.append(Object.assign(document.createElement('span'), { className: 'badge', textContent: 'Video' }));
+      }
+      btn.addEventListener('click', () => {
+        if (!galleryPhotos.some(g => g.id === p.id)) galleryPhotos.push(p);
+        openLightbox(p.id);
+      });
+      grid.append(btn);
+    }
+  };
+
+  const renderMemberSnaps = snaps => {
+    if (req !== profileReqSeq) return;
+    const list = (snaps || []).slice(0, 12);
+    $('mpSnapsCount').textContent = list.length ? `${list.length} recent` : '';
+    const ul = $('mpSnapsList');
+    ul.replaceChildren();
+    if (!list.length) {
+      ul.append(Object.assign(document.createElement('li'), {
+        className: 'mp-empty',
+        textContent: isMe ? 'No recent Snaps sent yet.' : 'No recent Snaps with this member yet.'
+      }));
+      return;
+    }
+    for (const m of list) {
+      const li = Object.assign(document.createElement('li'), { className: 'mp-snap-item' });
+      const st = getSnapState(m);
+      const mine = m.sender_id === me?.id;
+      const unopened = !mine && st.views === 0 && !st.expired;
+      const btn = Object.assign(document.createElement('button'), {
+        type: 'button',
+        className: `snap-btn${st.expired ? ' consumed' : ''}${unopened ? ' unopened' : ''}`,
+        textContent: buildSnapRowLabel(m),
+        disabled: st.expired
+      });
+      if (!st.expired) on(btn, 'click', () => openSnapViewer(m));
+      const time = Object.assign(document.createElement('small'), {
+        textContent: m._pending ? 'Pending' : formatChatTime(m.created_at)
+      });
+      li.append(btn, time);
+      ul.append(li);
+    }
+  };
+
+  const localPhotos = galleryPhotos.filter(p => p.owner_id === userId);
+  await renderMemberPhotos(localPhotos);
+
+  const cachedSnaps = [];
+  if (isMe) {
+    for (const peer of chatPeersData) {
+      if (!peer.chatId) continue;
+      const cached = await cacheGetMeta(`chatThread:${me.id}:${peer.chatId}`);
+      for (const m of cached?.messages || []) {
+        if (m.kind === 'snap' && m.sender_id === me.id) {
+          cachedSnaps.push({ ...m, _peerName: peer.name });
+        }
+      }
+    }
+  } else {
+    const peerEntry = chatPeersData.find(p => p.peerId === userId);
+    if (peerEntry?.chatId) {
+      const cached = await cacheGetMeta(`chatThread:${me.id}:${peerEntry.chatId}`);
+      for (const m of cached?.messages || []) {
+        if (m.kind === 'snap') cachedSnaps.push(m);
+      }
+    }
+  }
+  cachedSnaps.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+  renderMemberSnaps(cachedSnaps);
+
+  if (isAppOffline()) return;
+
+  // Refresh latest photos and Snaps from Supabase in parallel
+  try {
+    const cols = 'id, owner_id, file_key, thumb_key, media_type, caption, album, taken_at, created_at, visibility';
+    const photosPromise = run(
+      sb.from('photos')
+        .select(cols)
+        .eq('family_id', family.id)
+        .eq('owner_id', userId)
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: false })
+        .limit(12)
+    );
+    let snapsPromise = Promise.resolve([]);
+    if (isMe) {
+      const cids = chatPeersData.map(p => p.chatId).filter(Boolean);
+      if (cids.length) {
+        snapsPromise = run(
+          sb.from('messages')
+            .select('id, chat_id, sender_id, kind, file_key, view_once, max_views, view_count, opened_at, consumed, created_at')
+            .in('chat_id', cids)
+            .eq('kind', 'snap')
+            .eq('sender_id', me.id)
+            .order('created_at', { ascending: false })
+            .limit(12)
+        ).then(rows => (rows || []).map(r => ({
+          ...r,
+          _peerName: chatPeersData.find(p => p.chatId === r.chat_id)?.name || 'Member'
+        })));
+      }
+    } else {
+      const peerChatId = chatPeersData.find(p => p.peerId === userId)?.chatId;
+      if (peerChatId) {
+        snapsPromise = run(
+          sb.from('messages')
+            .select('id, chat_id, sender_id, kind, file_key, view_once, max_views, view_count, opened_at, consumed, created_at')
+            .eq('chat_id', peerChatId)
+            .eq('kind', 'snap')
+            .order('created_at', { ascending: false })
+            .limit(12)
+        );
+      }
+    }
+    const [freshPhotos, freshSnaps] = await Promise.all([photosPromise, snapsPromise]);
+    if (req !== profileReqSeq) return;
+    if (Array.isArray(freshPhotos)) await renderMemberPhotos(freshPhotos);
+    if (Array.isArray(freshSnaps) && (freshSnaps.length || !cachedSnaps.length)) {
+      renderMemberSnaps(freshSnaps);
+    }
+  } catch (err) {
+    if (!isNetworkError(err)) say(err?.message || 'Could not load member profile.', true);
+  }
 }
 
 async function openLightbox(photoId) {
@@ -3722,6 +3962,31 @@ function bindEvents() {
   $('galleryTabBtn').addEventListener('click', () => switchAppTab('gallery'));
   $('chatsTabBtn').addEventListener('click', () => switchAppTab('chats'));
   $('chatBackBtn').addEventListener('click', () => setChatThreadOpen(false));
+  $('chatPeerProfileBtn')?.addEventListener('click', () => {
+    if (activeChatPeerId) openMemberProfile(activeChatPeerId);
+  });
+  $('mpClose')?.addEventListener('click', closeMemberProfile);
+  $('memberProfileDialog')?.addEventListener('click', e => {
+    if (e.target === $('memberProfileDialog')) closeMemberProfile();
+  });
+  on($('mpMsgBtn'), 'click', async () => {
+    const uid = activeProfileUid;
+    if (!uid || uid === me?.id) return;
+    closeMemberProfile();
+    switchAppTab('chats');
+    await openDmWith(uid);
+  });
+  on($('mpSnapBtn'), 'click', async () => {
+    const uid = activeProfileUid;
+    if (!uid || uid === me?.id) return;
+    closeMemberProfile();
+    await startCamera({ mode: 'snap', peerId: uid });
+  });
+  $('mpEditNameBtn')?.addEventListener('click', () => {
+    closeMemberProfile();
+    editingProfile = true;
+    start().catch(err => say(err?.message || 'Failed to open profile.', true));
+  });
   on($('chatDeleteBtn'), 'click', async () => {
     if (!activeChatId) return;
     const peerLabel = names[activeChatPeerId] || 'this member';
@@ -4083,6 +4348,7 @@ function bindEvents() {
     if (e.key === 'Escape' && $('snapDialog').open) closeSnapViewer();
     if (e.key === 'Escape' && $('cameraDialog').open) closeCamera();
     if (e.key === 'Escape' && $('uploadDialog').open) closeUploadDialog();
+    if (e.key === 'Escape' && $('memberProfileDialog')?.open && !$('lightbox').open) closeMemberProfile();
     if ($('slideshowDialog').open) {
       if (e.key === 'Escape') closeSlideshow();
       else if (e.key === 'ArrowLeft') stepSlideshow(-1);

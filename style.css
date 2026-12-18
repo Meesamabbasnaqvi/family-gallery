@@ -642,6 +642,58 @@ figcaption {
   gap: 4px;
 }
 
+.tile-author {
+  border: 0;
+  background: none;
+  padding: 0;
+  color: var(--ink);
+  font-weight: 600;
+  font-size: inherit;
+  text-align: left;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tile-author:hover {
+  color: var(--primary);
+  text-decoration: underline;
+}
+
+.member-link {
+  border: 0;
+  background: transparent;
+  padding: 3px 4px;
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  text-align: left;
+  font-weight: 500;
+}
+
+.member-link:hover {
+  color: var(--primary);
+}
+
+.chat-peer-btn {
+  border: 0;
+  background: transparent;
+  padding: 2px 4px;
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.chat-peer-btn:hover {
+  color: var(--primary);
+}
+
 .cap-sub {
   color: var(--ink-muted);
   font-size: .78rem;
@@ -676,15 +728,151 @@ figcaption {
   font-size: .85rem;
 }
 
-dialog#uploadDialog {
-  width: min(94vw, 480px);
+dialog#uploadDialog,
+dialog#memberProfileDialog {
+  width: min(94vw, 500px);
   max-height: 92vh;
+  max-height: 92dvh;
   border: 1px solid var(--border);
   border-radius: 16px;
   padding: 16px;
   background: var(--surface);
   color: var(--ink);
   box-shadow: 0 16px 48px rgba(0, 0, 0, .38);
+}
+
+dialog#uploadDialog {
+  width: min(94vw, 480px);
+}
+
+dialog#memberProfileDialog {
+  display: grid;
+  gap: 14px;
+  align-content: start;
+  overflow-y: auto;
+}
+
+dialog#memberProfileDialog:not([open]) {
+  display: none;
+}
+
+#memberProfileDialog .lb-head {
+  padding: 0 0 8px;
+  background: transparent;
+  border-bottom: 1px solid var(--border);
+  margin: 0;
+}
+
+.mp-ident {
+  gap: 12px;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+
+.mp-avatar {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  background: var(--primary-soft);
+  color: var(--primary-ink);
+  font-size: 1.25rem;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+}
+
+.mp-ident-text {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.mp-ident-text h2 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mp-actions {
+  gap: 8px;
+}
+
+.mp-actions button {
+  padding: 7px 14px;
+  border-radius: 999px;
+  font-size: .88rem;
+  font-weight: 600;
+}
+
+.mp-section {
+  display: grid;
+  gap: 8px;
+}
+
+.mp-section-head {
+  font-size: .92rem;
+}
+
+.mp-photos-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.mp-photo-btn {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0;
+  overflow: hidden;
+  background: var(--surface-muted);
+  position: relative;
+  aspect-ratio: 1;
+}
+
+.mp-photo-btn img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.mp-snaps-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: 7px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.mp-snap-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 8px 10px;
+  font-size: .85rem;
+}
+
+.mp-snap-item small {
+  color: var(--ink-muted);
+  font-size: .76rem;
+  white-space: nowrap;
+}
+
+.mp-empty {
+  grid-column: 1 / -1;
+  color: var(--ink-muted);
+  font-size: .85rem;
+  text-align: center;
+  padding: 12px 8px;
+  background: var(--surface-muted);
+  border-radius: 10px;
 }
 
 dialog#lightbox {
@@ -711,7 +899,8 @@ dialog#lightbox:not([open]) {
 
 dialog#lightbox::backdrop,
 dialog#cameraDialog::backdrop,
-dialog#uploadDialog::backdrop {
+dialog#uploadDialog::backdrop,
+dialog#memberProfileDialog::backdrop {
   background: rgba(0, 0, 0, .92);
 }
 
