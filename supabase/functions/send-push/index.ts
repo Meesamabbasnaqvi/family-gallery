@@ -1,9 +1,10 @@
 // Supabase Edge Function: sends Web Push notifications on DB webhook INSERT events.
 // Deploy:
-//   supabase secrets set VAPID_PUBLIC_KEY=... VAPID_PRIVATE_KEY=... VAPID_SUBJECT=mailto:you@example.com
+//   supabase secrets set VAPID_PUBLIC_KEY=... VAPID_PRIVATE_KEY=... VAPID_SUBJECT=mailto:you@example.com WEBHOOK_SECRET=long-random-secret
 //   supabase functions deploy send-push --no-verify-jwt
-// Then create Database Webhooks in Supabase Dashboard (or pg_net) calling this URL on INSERT for:
-//   public.messages, public.photos, public.photo_comments, public.join_requests
+// Then create Database Webhooks in Supabase Dashboard with HTTP header:
+//   x-webhook-secret: <your WEBHOOK_SECRET>
+// for INSERT events on: public.messages, public.photos, public.photo_comments, public.join_requests
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import webpush from 'npm:web-push@3.6.7';
@@ -13,6 +14,17 @@ const SERVICE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
 const VAPID_PUBLIC = Deno.env.get('VAPID_PUBLIC_KEY') ?? '';
 const VAPID_PRIVATE = Deno.env.get('VAPID_PRIVATE_KEY') ?? '';
 const VAPID_SUBJECT = Deno.env.get('VAPID_SUBJECT') ?? 'mailto:admin@example.com';
+const WEBHOOK_SECRET = Deno.env.get('WEBHOOK_SECRET') ?? '';
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const ab = enc.encode(a);
+  const bb = enc.encode(b);
+  if (ab.length !== bb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ bb[i];
+  return diff === 0;
+}
 
 if (VAPID_PUBLIC && VAPID_PRIVATE) {
   webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC, VAPID_PRIVATE);
@@ -97,14 +109,16 @@ async function resolveEvent(table: string, record: Record<string, unknown>) {
 
   if (table === 'join_requests') {
     const familyId = String(record.family_id || '');
+    const requesterId = String(record.user_id || '');
     if (!familyId || record.status !== 'pending') return null;
     const { data: fam } = await sb.from('families').select('name, created_by').eq('id', familyId).maybeSingle();
-    if (!fam?.created_by || fam.created_by === record.user_id) return null;
+    if (!fam?.created_by || fam.created_by === requesterId) return null;
+    const requesterName = await profileName(requesterId);
     return {
       recipients: [fam.created_by],
       payload: {
         title: `Join request for ${fam.name || 'your family'}`,
-        body: `${String(record.email || 'Someone')} wants to join. Open menu to review.`,
+        body: `${requesterName} wants to join. Open menu to review.`,
         tag: `fg-join-${familyId}`,
         tab: 'gallery',
         requests: true
@@ -117,6 +131,13 @@ async function resolveEvent(table: string, record: Record<string, unknown>) {
 
 Deno.serve(async req => {
   if (req.method !== 'POST') return new Response('Method not allowed', { status: 405 });
+  if (!WEBHOOK_SECRET) {
+    return new Response(JSON.stringify({ error: 'WEBHOOK_SECRET not configured' }), { status: 500 });
+  }
+  const providedSecret = req.headers.get('x-webhook-secret') ?? '';
+  if (!providedSecret || !timingSafeEqualStr(providedSecret, WEBHOOK_SECRET)) {
+    return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 });
+  }
   if (!VAPID_PUBLIC || !VAPID_PRIVATE) {
     return new Response(JSON.stringify({ error: 'VAPID keys not configured' }), { status: 500 });
   }

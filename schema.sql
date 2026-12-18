@@ -122,9 +122,9 @@ create table if not exists join_requests (
 create table if not exists push_subscriptions (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null default auth.uid() references profiles on delete cascade,
-  endpoint text not null unique,
-  p256dh text not null,
-  auth text not null,
+  endpoint text not null unique check (endpoint like 'https://%' and char_length(endpoint) <= 2048),
+  p256dh text not null check (char_length(p256dh) between 10 and 512),
+  auth text not null check (char_length(auth) between 8 and 256),
   user_agent text,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
@@ -132,6 +132,7 @@ create table if not exists push_subscriptions (
 
 alter table messages add column if not exists max_views integer;
 alter table messages add column if not exists view_count integer not null default 0;
+alter table messages add column if not exists last_opened_at timestamptz;
 do $$ begin
   if not exists (select 1 from pg_constraint where conname = 'messages_max_views_check') then
     alter table messages add constraint messages_max_views_check check (max_views is null or max_views > 0);
@@ -192,7 +193,18 @@ create or replace function can_view_snap(obj_name text) returns boolean
 language sql security definer stable set search_path = public as
 $$ select exists(
   select 1 from messages m
-  where m.file_key = obj_name and is_chat_member(m.chat_id) and m.consumed = false
+  where m.file_key = obj_name
+    and is_chat_member(m.chat_id)
+    and m.consumed = false
+    and (
+      m.sender_id = auth.uid()
+      or (m.view_once = false and m.max_views is null)
+      or (
+        m.last_opened_at is not null
+        and m.last_opened_at > now() - interval '30 seconds'
+        and m.view_count <= coalesce(m.max_views, 1)
+      )
+    )
 ) $$;
 
 create or replace function create_family(family_name text) returns uuid
@@ -433,7 +445,12 @@ begin
   end if;
 
   if rec.sender_id <> uid then
-    update messages set view_count = view_count + 1, opened_at = coalesce(opened_at, now()) where id = msg_id and not consumed and (eff_max is null or view_count < eff_max) returning view_count into new_views;
+    update messages
+    set view_count = view_count + 1,
+        opened_at = coalesce(opened_at, now()),
+        last_opened_at = now()
+    where id = msg_id and not consumed and (eff_max is null or view_count < eff_max)
+    returning view_count into new_views;
     if not found then
       update messages set consumed = true where id = msg_id and not consumed;
       return jsonb_build_object('file_key', null, 'view_once', rec.view_once, 'max_views', eff_max, 'view_count', rec.view_count, 'opened_at', coalesce(rec.opened_at, now()), 'consumed', true);

@@ -1,11 +1,12 @@
-const CACHE_NAME = 'family-gallery-shell-v27';
+const CACHE_NAME = 'family-gallery-shell-v28';
 const SHELL_ASSETS = [
   './',
   './index.html',
-  './style.css?v=34',
-  './vendor/supabase.min.js?v=34',
-  './config.js?v=34',
-  './app.js?v=34',
+  './theme-init.js?v=35',
+  './style.css?v=35',
+  './vendor/supabase.min.js?v=35',
+  './config.js?v=35',
+  './app.js?v=35',
   './manifest.webmanifest',
   './icons/icon-192.png',
   './icons/icon-512.png'
@@ -131,8 +132,23 @@ self.addEventListener('push', event => {
 
 self.addEventListener('notificationclick', event => {
   event.notification.close();
-  const data = event.notification.data || {};
-  const targetUrl = new URL(data.url || './', self.location.origin);
+  const raw = event.notification.data || {};
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const data = {
+    url: './',
+    tab: raw.tab === 'chats' ? 'chats' : 'gallery',
+    peerId: typeof raw.peerId === 'string' && uuidRe.test(raw.peerId) ? raw.peerId : null,
+    photoId: typeof raw.photoId === 'string' && uuidRe.test(raw.photoId) ? raw.photoId : null,
+    requests: Boolean(raw.requests)
+  };
+  let targetUrl = new URL('./', self.location.origin);
+  try {
+    const parsed = new URL(typeof raw.url === 'string' ? raw.url : './', self.location.origin);
+    if (parsed.origin === self.location.origin) {
+      targetUrl = parsed;
+      data.url = parsed.pathname + parsed.search;
+    }
+  } catch { }
   if (data.tab) targetUrl.searchParams.set('tab', data.tab);
   if (data.peerId) targetUrl.searchParams.set('peer', data.peerId);
   if (data.photoId) targetUrl.searchParams.set('photo', data.photoId);

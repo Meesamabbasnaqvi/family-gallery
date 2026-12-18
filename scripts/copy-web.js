@@ -6,6 +6,7 @@ const out = path.join(root, 'www');
 const items = [
   'index.html',
   'style.css',
+  'theme-init.js',
   'app.js',
   'config.js',
   'sw.js',

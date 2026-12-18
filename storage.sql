@@ -23,7 +23,8 @@ create policy photo_view on storage.objects for select to authenticated
     (storage.foldername(name))[1] = auth.uid()::text
     or exists (
       select 1 from public.photos p
-      where p.file_key = objects.name or p.thumb_key = objects.name
+      where (p.file_key = objects.name or p.thumb_key = objects.name)
+        and public.can_view_photo(p.id)
     )
     or public.can_view_snap(objects.name)
   ));

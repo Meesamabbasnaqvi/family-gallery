@@ -5,6 +5,7 @@
   <meta charset="utf-8">
   <meta name="viewport"
     content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.supabase.co; media-src 'self' blob: https://*.supabase.co; connect-src 'self' https://*.supabase.co wss://*.supabase.co; object-src 'none'; base-uri 'self'; form-action 'self';">
   <meta name="theme-color" content="#4f46e5">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -12,8 +13,8 @@
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="apple-touch-icon" href="icons/icon-192.png">
   <link rel="icon" type="image/png" href="icons/icon-192.png">
-  <script>try { var t = localStorage.getItem('fg_theme') || 'indigo'; document.documentElement.dataset.theme = t; } catch (e) { }</script>
-  <link rel="stylesheet" href="style.css?v=34">
+  <script src="theme-init.js?v=35"></script>
+  <link rel="stylesheet" href="style.css?v=35">
 </head>
 
 <body>
@@ -523,9 +524,9 @@
     </div>
   </dialog>
 
-  <script src="vendor/supabase.min.js?v=34"></script>
-  <script src="config.js?v=34"></script>
-  <script src="app.js?v=34"></script>
+  <script src="vendor/supabase.min.js?v=35"></script>
+  <script src="config.js?v=35"></script>
+  <script src="app.js?v=35"></script>
 </body>
 
 </html>

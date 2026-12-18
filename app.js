@@ -1851,8 +1851,12 @@ function openSlideshow() {
   renderSlide(0);
 }
 
+function isSafeMediaUrl(url) {
+  return typeof url === 'string' && /^(?:https?:|blob:|capacitor:)/i.test(url.trim());
+}
+
 function openPhotoWindow(url) {
-  if (!url) return false;
+  if (!isSafeMediaUrl(url)) return false;
   const win = typeof window !== 'undefined' && typeof window.open === 'function'
     ? window.open(url, 'familyPhotoWindow', 'popup=yes,width=980,height=760,resizable=yes,scrollbars=yes')
     : null;
