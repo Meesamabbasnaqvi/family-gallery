@@ -169,6 +169,10 @@ let snapSecondsLeft = 0;
 let snapBlobUrl = null;
 let pendingNotifTarget = null;
 let passwordRecoveryMode = false;
+let swRegisterPromise = null;
+let pushSubState = 'idle'; // 'idle' | 'syncing' | 'active' | 'live-only'
+const recentNotifEvents = new Map();
+const seenJoinReqAt = new Map();
 
 const storeGet = key => { try { return localStorage.getItem(key); } catch { return null; } };
 const storeSet = (key, val) => { try { val ? localStorage.setItem(key, val) : localStorage.removeItem(key); } catch { } };
@@ -179,6 +183,14 @@ function urlBase64ToUint8Array(base64) {
   return Uint8Array.from(raw, c => c.charCodeAt(0));
 }
 
+function uint8ArraysEqual(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 function getVapidPublicKey() {
   return typeof VAPID_PUBLIC_KEY === 'string' ? VAPID_PUBLIC_KEY.trim() : '';
 }
@@ -187,7 +199,10 @@ function isNotifySupported() {
   return !isNativeCap() && typeof Notification !== 'undefined';
 }
 
-function updateNotifyUI(pushSubscribed = false) {
+function updateNotifyUI(pushSubscribed = null) {
+  if (typeof pushSubscribed === 'boolean') {
+    pushSubState = pushSubscribed ? 'active' : 'idle';
+  }
   const row = $('notifyRow');
   const btn = $('notifyBtn');
   const status = $('notifyStatus');
@@ -202,26 +217,36 @@ function updateNotifyUI(pushSubscribed = false) {
   if (perm === 'denied') {
     btn.textContent = 'Alerts blocked';
     btn.disabled = true;
-    status.textContent = 'Blocked';
-    status.dataset.state = 'blocked';
+    status.textContent = 'Blocked in browser';
     return;
   }
   btn.disabled = false;
   if (enabled) {
     btn.textContent = 'Disable alerts';
-    status.textContent = pushSubscribed ? 'Push + Live' : (getVapidPublicKey() ? 'Syncing push...' : 'Live');
-    status.dataset.state = 'on';
+    if (pushSubState === 'active') status.textContent = 'On (Push + Live)';
+    else if (!getVapidPublicKey()) status.textContent = 'On (Live)';
+    else if (pushSubState === 'live-only') status.textContent = 'On (Live only)';
+    else status.textContent = 'On (Syncing push...)';
   } else {
     btn.textContent = 'Enable alerts';
     status.textContent = 'Off';
-    status.dataset.state = 'off';
   }
 }
 
 async function getSwReg() {
   if (isNativeCap() || typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return null;
   try {
-    return (await navigator.serviceWorker.getRegistration?.('./')) || (await navigator.serviceWorker.ready) || null;
+    if (swRegisterPromise) await swRegisterPromise.catch(() => null);
+    const reg = (await navigator.serviceWorker.getRegistration?.('./')) || null;
+    if (reg?.active) return reg;
+    if (navigator.serviceWorker.ready) {
+      const readyReg = await Promise.race([
+        navigator.serviceWorker.ready,
+        new Promise(resolve => setTimeout(() => resolve(null), 8000))
+      ]);
+      if (readyReg) return readyReg;
+    }
+    return reg;
   } catch {
     return null;
   }
@@ -229,32 +254,53 @@ async function getSwReg() {
 
 async function syncPushSubscription() {
   if (!isNotifySupported() || Notification.permission !== 'granted' || storeGet('fg_notify') === 'off') {
+    pushSubState = 'idle';
     updateNotifyUI(false);
     return false;
   }
   const vapid = getVapidPublicKey();
+  if (!vapid || typeof PushManager === 'undefined' || !me || !sb) {
+    pushSubState = vapid ? 'live-only' : 'idle';
+    updateNotifyUI();
+    return false;
+  }
+  pushSubState = 'syncing';
+  updateNotifyUI();
   const reg = await getSwReg();
-  if (!vapid || !reg?.pushManager || typeof PushManager === 'undefined' || !me || !sb) {
-    updateNotifyUI(false);
+  if (!reg?.pushManager || !reg?.active) {
+    pushSubState = 'live-only';
+    updateNotifyUI();
     return false;
   }
   try {
+    const appKey = urlBase64ToUint8Array(vapid);
     let sub = await reg.pushManager.getSubscription();
+    if (sub?.options?.applicationServerKey) {
+      const rawKey = sub.options.applicationServerKey;
+      const existingKey = rawKey instanceof Uint8Array
+        ? rawKey
+        : new Uint8Array(ArrayBuffer.isView(rawKey) ? rawKey.buffer : rawKey);
+      if (!uint8ArraysEqual(existingKey, appKey)) {
+        await sub.unsubscribe().catch(() => { });
+        sub = null;
+      }
+    }
     if (!sub) {
       sub = await reg.pushManager.subscribe({
         userVisibleOnly: true,
-        applicationServerKey: urlBase64ToUint8Array(vapid)
+        applicationServerKey: appKey
       });
     }
-    const json = sub.toJSON?.() || {};
-    const p256dh = json.keys?.p256dh || '';
-    const auth = json.keys?.auth || '';
-    if (sub.endpoint && p256dh && auth) {
+    const upsertSub = async pushSub => {
+      const json = pushSub?.toJSON?.() || {};
+      const p256dh = json.keys?.p256dh || '';
+      const auth = json.keys?.auth || '';
+      if (!pushSub?.endpoint || !p256dh || !auth) return false;
       await run(
         sb.from('push_subscriptions').upsert(
           {
             user_id: me.id,
-            endpoint: sub.endpoint,
+            endpoint: pushSub.endpoint,
             p256dh,
             auth,
             user_agent: (typeof navigator !== 'undefined' ? navigator.userAgent : '').slice(0, 200),
@@ -263,15 +309,34 @@ async function syncPushSubscription() {
           { onConflict: 'endpoint' }
         )
       );
+      return true;
+    };
+
+    let saved = false;
+    try {
+      saved = await upsertSub(sub);
+    } catch {
+      // If a previous account on this browser still owns this endpoint row, rotate to a fresh endpoint
+      await sub.unsubscribe().catch(() => { });
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: appKey
+      });
+      saved = await upsertSub(sub);
+    }
+    if (saved) {
+      pushSubState = 'active';
       updateNotifyUI(true);
       return true;
     }
   } catch { }
-  updateNotifyUI(false);
+  pushSubState = 'live-only';
+  updateNotifyUI();
   return false;
 }
 
 async function removePushSubscription() {
+  pushSubState = 'idle';
   const reg = await getSwReg();
   if (!reg?.pushManager) {
     updateNotifyUI(false);
@@ -321,28 +386,88 @@ async function toggleNotifications() {
   );
 }
 
-async function triggerLocalNotification({ title, body, tag, tab = 'gallery', peerId = null, photoId = null, requests = false }) {
-  if (!isNotifySupported() || Notification.permission !== 'granted' || storeGet('fg_notify') === 'off') return;
-  const visible = typeof document !== 'undefined' && document.visibilityState === 'visible';
-  if (visible && !$('app')?.hidden) {
-    if (tab === 'chats' && activeTab === 'chats' && peerId && activeChatPeerId === peerId) return;
-    if (tab === 'gallery' && !photoId && !requests && activeTab === 'gallery') return;
+function recordNotifEvent(eventId) {
+  if (!eventId) return;
+  const now = Date.now();
+  for (const [k, ts] of recentNotifEvents) {
+    if (now - ts > 60000) recentNotifEvents.delete(k);
   }
-  const data = { url: './', tab, peerId, photoId, requests };
+  recentNotifEvents.set(String(eventId), now);
+}
+
+function hasRecentNotifEvent(eventId) {
+  if (!eventId) return false;
+  const ts = recentNotifEvents.get(String(eventId));
+  if (!ts) return false;
+  if (Date.now() - ts > 60000) {
+    recentNotifEvents.delete(String(eventId));
+    return false;
+  }
+  return true;
+}
+
+function shouldSuppressNotification({ tab = 'gallery', peerId = null, photoId = null, requests = false, familyId = null }) {
+  const visible = typeof document !== 'undefined' && document.visibilityState === 'visible';
+  if (!visible || !$('app') || $('app').hidden) return false;
+  if (familyId && family?.id && familyId !== family.id) return false;
+  const modalOpen = Boolean(
+    $('cameraDialog')?.open ||
+    $('snapDialog')?.open ||
+    $('slideshowDialog')?.open ||
+    $('uploadDialog')?.open ||
+    $('memberProfileDialog')?.open
+  );
+  if ($('lightbox')?.open) {
+    const activePhoto = activeLightboxIdx >= 0 ? galleryPhotos[activeLightboxIdx] : null;
+    return Boolean(photoId && activePhoto?.id === photoId && !modalOpen);
+  }
+  if (modalOpen) return false;
+  if (tab === 'chats') {
+    const threadVisible = typeof window === 'undefined' || window.innerWidth > 720 || $('chatsView')?.classList.contains('in-thread');
+    return Boolean(activeTab === 'chats' && peerId && activeChatPeerId === peerId && threadVisible);
+  }
+  return Boolean(tab === 'gallery' && !photoId && !requests && activeTab === 'gallery');
+}
+
+async function handlePushShownFromSw(data) {
+  if (!data) return;
+  if (data.eventId) recordNotifEvent(data.eventId);
+  if (shouldSuppressNotification(data) && data.tag) {
+    const reg = await getSwReg();
+    const list = await reg?.getNotifications?.({ tag: data.tag }).catch(() => []);
+    for (const n of list || []) {
+      if (!data.eventId || n.data?.eventId === data.eventId) n.close();
+    }
+  }
+}
+
+async function triggerLocalNotification({ title, body, tag, tab = 'gallery', peerId = null, photoId = null, familyId = null, requests = false, eventId = null }) {
+  if (!isNotifySupported() || Notification.permission !== 'granted' || storeGet('fg_notify') === 'off') return;
+  if (shouldSuppressNotification({ tab, peerId, photoId, requests, familyId })) return;
+  if (hasRecentNotifEvent(eventId)) return;
+  if (eventId) recordNotifEvent(eventId);
+  const resolvedTag = tag || `fg-${Date.now()}`;
+  const data = { url: './', tab, peerId, photoId, familyId: familyId || family?.id || null, requests, eventId };
   try {
     const reg = await getSwReg();
-    if (reg?.showNotification) {
+    if (reg?.active && reg?.showNotification) {
+      if (eventId && typeof reg.getNotifications === 'function') {
+        const existing = await reg.getNotifications({ tag: resolvedTag }).catch(() => []);
+        if (existing.some(n => n.data?.eventId === eventId)) return;
+      }
       await reg.showNotification(title, {
         body,
         icon: './icons/icon-192.png',
         badge: './icons/icon-192.png',
-        tag: tag || `fg-${Date.now()}`,
+        tag: resolvedTag,
         renotify: true,
         data
       });
       return;
     }
-    const n = new Notification(title, { body, icon: './icons/icon-192.png', tag });
+  } catch { }
+  try {
+    const n = new Notification(title, { body, icon: './icons/icon-192.png', tag: resolvedTag });
     n.onclick = () => {
       try { window.focus?.(); } catch { }
       handleNotificationTarget(data).catch(() => { });
@@ -357,6 +482,16 @@ async function handleNotificationTarget(target) {
     pendingNotifTarget = target;
     return;
   }
+  if (target.familyId && UUID_RE.test(target.familyId) && family.id !== target.familyId) {
+    const targetFam = families.find(f => f.id === target.familyId);
+    if (targetFam) {
+      family = targetFam;
+      if ($('familySelect')) $('familySelect').value = targetFam.id;
+      pendingNotifTarget = { ...target, familyId: null };
+      await enterFamily().catch(() => { });
+      return;
+    }
+  }
   if (target.requests) {
     setMenuOpen(true);
     if ($('manageFamily')) $('manageFamily').open = true;
@@ -364,9 +499,11 @@ async function handleNotificationTarget(target) {
     return;
   }
   if (target.tab === 'chats') {
-    switchAppTab('chats');
-    if (target.peerId && names[target.peerId]) {
+    switchAppTab('chats', false);
+    if (target.peerId) {
       await openDmWith(target.peerId).catch(() => { });
+    } else {
+      await refreshChatList().catch(() => { });
     }
     return;
   }
@@ -427,16 +564,19 @@ function captureInviteFromUrl() {
   const peerId = rawPeer && UUID_RE.test(rawPeer) ? rawPeer : null;
   const rawPhoto = params.get('photo')?.trim();
   const photoId = rawPhoto && UUID_RE.test(rawPhoto) ? rawPhoto : null;
+  const rawFamily = params.get('family')?.trim();
+  const familyId = rawFamily && UUID_RE.test(rawFamily) ? rawFamily : null;
   const requests = params.get('requests') === '1';
-  if (tab || peerId || photoId || requests) {
-    pendingNotifTarget = { tab: tab || 'gallery', peerId, photoId, requests };
+  if (tab || peerId || photoId || familyId || requests) {
+    pendingNotifTarget = { tab: tab || 'gallery', peerId, photoId, familyId, requests };
   }
-  if ((code || params.has('shared') || rawTab || rawPeer || rawPhoto || params.has('requests')) && typeof history !== 'undefined' && typeof history.replaceState === 'function') {
+  if ((code || params.has('shared') || rawTab || rawPeer || rawPhoto || rawFamily || params.has('requests')) && typeof history !== 'undefined' && typeof history.replaceState === 'function') {
     params.delete('invite');
     params.delete('shared');
     params.delete('tab');
     params.delete('peer');
     params.delete('photo');
+    params.delete('family');
     params.delete('requests');
     const rest = params.toString();
     history.replaceState(null, '', location.pathname + (rest ? '?' + rest : '') + (location.hash || ''));
@@ -486,8 +626,9 @@ async function copyText(text, successMsg, fallbackLabel) {
 }
 
 function updateInviteDisplay() {
-  const code = family?.invite_code || '';
-  $('invite').textContent = code ? `Share only with family · Code: ${code}` : '';
+  const link = buildInviteLink(family?.invite_code);
+  const label = link.includes('?invite=') ? 'Invite link' : 'Invite code';
+  $('invite').textContent = `${label} (share only with family): ${link}`;
 }
 
 // Supabase returns errors instead of throwing them, so turn them into exceptions
@@ -1549,10 +1690,22 @@ async function flushOutbox() {
   }
 }
 
+function findMemberNameAcrossFamilies(userId) {
+  if (!userId) return null;
+  if (names[userId]) return names[userId];
+  const snap = getBootSnapshot(me?.id);
+  for (const list of Object.values(snap?.membersByFamily || {})) {
+    const hit = (list || []).find(m => m.user_id === userId);
+    if (hit?.profiles?.name) return hit.profiles.name;
+  }
+  return null;
+}
+
 function subscribeChatRealtime() {
   unsubscribeChatRealtime();
   if (!family || !me || typeof sb?.channel !== 'function') return;
-  chatChannel = sb.channel(`fg-chat-${family.id}`)
+  const famId = family.id;
+  chatChannel = sb.channel(`fg-chat-${famId}`)
     .on('postgres_changes', { event: '*', schema: 'public', table: 'messages' }, async payload => {
       const row = payload.new || payload.old;
       if (!row) return;
@@ -1564,29 +1717,38 @@ function subscribeChatRealtime() {
       }
       await refreshChatList().catch(() => { });
       if (payload.eventType === 'INSERT' && payload.new?.sender_id && payload.new.sender_id !== me?.id) {
-        const sender = names[payload.new.sender_id] || 'Family';
+        let msgFamilyId = chatPeersData.some(p => p.chatId === row.chat_id) ? famId : null;
+        if (!msgFamilyId) {
+          const chRes = await Promise.resolve(sb.from('chats').select('family_id').eq('id', row.chat_id).maybeSingle()).catch(() => null);
+          msgFamilyId = chRes?.data?.family_id || null;
+        }
+        const sender = findMemberNameAcrossFamilies(payload.new.sender_id) || 'Family';
         const isSnap = payload.new.kind === 'snap';
         triggerLocalNotification({
           title: isSnap ? `New Snap from ${sender}` : sender,
           body: isSnap ? 'Tap to open before it expires' : (payload.new.body || 'Sent a message'),
           tag: `fg-chat-${row.chat_id}`,
           tab: 'chats',
-          peerId: payload.new.sender_id
+          peerId: payload.new.sender_id,
+          familyId: msgFamilyId,
+          eventId: payload.new.id
         }).catch(() => { });
       }
     })
-    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'photos', filter: `family_id=eq.${family.id}` }, async payload => {
+    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'photos', filter: `family_id=eq.${famId}` }, async payload => {
       const p = payload.new;
       if (!p || p.owner_id === me?.id) return;
       const owner = names[p.owner_id] || 'Family';
-      await loadGallery(true, true).catch(() => { });
       triggerLocalNotification({
         title: `New memory from ${owner}`,
         body: p.caption || p.album || 'Added a new photo to the family gallery',
         tag: `fg-photo-${p.id}`,
         tab: 'gallery',
-        photoId: p.id
+        photoId: p.id,
+        familyId: p.family_id || famId,
+        eventId: p.id
       }).catch(() => { });
+      await loadGallery(true, true).catch(() => { });
     })
     .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'photo_comments' }, async payload => {
       const c = payload.new;
@@ -1595,25 +1757,39 @@ function subscribeChatRealtime() {
       if (activePhoto?.id === c.photo_id) {
         await loadComments(activePhoto).catch(() => { });
       }
-      const author = names[c.user_id] || 'Family';
+      let commentFamilyId = galleryPhotos.some(p => p.id === c.photo_id) ? famId : null;
+      if (!commentFamilyId) {
+        const phRes = await Promise.resolve(sb.from('photos').select('family_id').eq('id', c.photo_id).maybeSingle()).catch(() => null);
+        commentFamilyId = phRes?.data?.family_id || null;
+      }
+      const author = findMemberNameAcrossFamilies(c.user_id) || 'Family';
       triggerLocalNotification({
         title: `${author} commented on a photo`,
         body: c.body || 'Left a comment',
         tag: `fg-comment-${c.photo_id}`,
         tab: 'gallery',
-        photoId: c.photo_id
+        photoId: c.photo_id,
+        familyId: commentFamilyId,
+        eventId: c.id
       }).catch(() => { });
     })
-    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'join_requests', filter: `family_id=eq.${family.id}` }, async payload => {
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'join_requests', filter: `family_id=eq.${famId}` }, async payload => {
       const req = payload.new;
-      if (!req || req.user_id === me?.id || family?.created_by !== me?.id) return;
-      await refreshPendingRequests().catch(() => { });
+      if (!req || req.status !== 'pending' || req.user_id === me?.id || family?.created_by !== me?.id) return;
+      const seenKey = `${req.id}:${req.created_at || ''}`;
+      if (seenJoinReqAt.has(seenKey)) return;
+      seenJoinReqAt.set(seenKey, Date.now());
+      const rows = await refreshPendingRequests().catch(() => []);
+      const matched = (rows || []).find(r => r.id === req.id);
+      const requesterName = matched?.name || 'Someone';
       triggerLocalNotification({
         title: `Join request for ${family.name || 'your family'}`,
-        body: `${req.email || 'Someone'} wants to join. Open menu to approve.`,
-        tag: `fg-join-${family.id}`,
+        body: `${requesterName} wants to join. Open menu to review.`,
+        tag: `fg-join-${famId}`,
         tab: 'gallery',
-        requests: true
+        familyId: famId,
+        requests: true,
+        eventId: `join-${req.id}-${req.created_at || ''}`
       }).catch(() => { });
     })
     .subscribe();
@@ -1663,24 +1839,9 @@ function showOfflineScreen(bodyText = 'Connect to the internet to sign in or loa
   $('offlineView').hidden = false;
 }
 
-function syncMenuAccount(name) {
-  const btn = $('editProfileBtn');
-  const card = $('menuAccountCard');
-  const avatar = $('menuProfileAvatar');
-  const clean = (name || '').trim();
-  if (btn) {
-    btn.textContent = clean;
-    btn.hidden = !clean;
-  }
-  if (avatar) avatar.textContent = clean ? clean.charAt(0).toUpperCase() : '?';
-  if (card) card.hidden = !clean;
-}
-
 function setMenuOpen(open) {
-  const isOpen = Boolean(open);
-  $('menuPanel').hidden = !isOpen;
-  if ($('menuBackdrop')) $('menuBackdrop').hidden = !isOpen;
-  $('menuBtn').setAttribute('aria-expanded', String(isOpen));
+  $('menuPanel').hidden = !open;
+  $('menuBtn').setAttribute('aria-expanded', String(Boolean(open)));
   syncNavHistory();
 }
 
@@ -2257,6 +2418,7 @@ async function refreshPendingRequests() {
     ? `Family members & settings (${rows.length} pending)`
     : 'Family members & settings';
   $('menuBtn').classList.toggle('has-pending', rows.length > 0);
+  return rows;
 }
 
 async function refreshMyPendingRequests() {
@@ -2504,6 +2666,11 @@ async function enterFamily(offlineBoot = null, silentCacheFirst = false, preserv
     await refreshAlbums(cachedAlbums);
     await loadGallery(true);
     await refreshChatList().catch(() => { });
+    if (pendingNotifTarget) {
+      const target = pendingNotifTarget;
+      pendingNotifTarget = null;
+      handleNotificationTarget(target).catch(() => { });
+    }
     if (!silentCacheFirst) say("You're offline — showing saved photos. Connect to sync or message.");
     return;
   }
@@ -2542,7 +2709,12 @@ async function enterFamily(offlineBoot = null, silentCacheFirst = false, preserv
   ]);
   subscribeChatRealtime();
   syncPushSubscription().catch(() => { });
-  if (prevTab === 'chats') switchAppTab('chats', false);
+  if (prevTab === 'chats') {
+    switchAppTab('chats', false);
+    if (preserveUiState && activeChatId) {
+      await loadChatMessages(activeChatId).catch(() => { });
+    }
+  }
   if (pendingNotifTarget) {
     const target = pendingNotifTarget;
     pendingNotifTarget = null;
@@ -2586,7 +2758,7 @@ async function syncBootInBackground(seq) {
       return;
     }
     myProfile = prof;
-    syncMenuAccount(myProfile.name);
+    $('editProfileBtn').textContent = myProfile.name;
     families = fams || [];
     await pruneStaleFamilyBoot(me.id, families);
     if (seq !== startSeq || passwordRecoveryMode) return;
@@ -2630,7 +2802,8 @@ async function start(sessionOverride) {
       family = families.find(f => f.id === savedId) || cachedBoot.family || families[0];
       $('menuBtn').hidden = false;
       $('logout').hidden = false;
-      syncMenuAccount(myProfile.name);
+      $('editProfileBtn').textContent = myProfile.name;
+      $('editProfileBtn').hidden = false;
       $('switchFamilyBtn').hidden = false;
       $('familySelect').replaceChildren(...families.map(f => new Option(f.name, f.id)));
       $('familySelect').value = family.id;
@@ -2688,7 +2861,7 @@ async function start(sessionOverride) {
   $('menuFamilySection').hidden = true;
   $('familyBadge').textContent = '';
   $('logout').hidden = !me;
-  syncMenuAccount('');
+  $('editProfileBtn').hidden = true;
   $('switchFamilyBtn').hidden = true;
 
   if (!me) {
@@ -2698,6 +2871,7 @@ async function start(sessionOverride) {
     names = {};
     resetGalleryState();
     resetChatState();
+    await removePushSubscription().catch(() => { });
     await clearMediaCache();
     $('resend').hidden = true;
     $('inviteBanner').hidden = !storeGet('fg_pending_invite');
@@ -2733,7 +2907,8 @@ async function start(sessionOverride) {
     return;
   }
 
-  syncMenuAccount(myProfile.name);
+  $('editProfileBtn').textContent = myProfile.name;
+  $('editProfileBtn').hidden = false;
 
   const pendingInvite = storeGet('fg_pending_invite');
   if (pendingInvite && !offlineBoot) {
@@ -4011,12 +4186,6 @@ function bindEvents() {
     if (opening && family?.created_by === me?.id) refreshPendingRequests().catch(() => { });
   });
 
-  $('menuCloseBtn')?.addEventListener('click', () => setMenuOpen(false));
-  $('menuBackdrop')?.addEventListener('click', () => setMenuOpen(false));
-  $('menuAccountCard')?.addEventListener('click', e => {
-    if (e.target !== $('editProfileBtn')) $('editProfileBtn')?.click();
-  });
-
   document.addEventListener('click', e => {
     if (!$('menuPanel').hidden && !e.target.closest?.('.menu-wrap')) setMenuOpen(false);
   });
@@ -4861,10 +5030,12 @@ function initPwa() {
     })).catch(() => { });
   }
   if (!isNativeCap() && typeof navigator !== 'undefined' && 'serviceWorker' in navigator && typeof location !== 'undefined' && location.protocol?.startsWith('http')) {
-    navigator.serviceWorker.register('./sw.js').catch(() => { });
+    swRegisterPromise = navigator.serviceWorker.register('./sw.js').catch(() => null);
     navigator.serviceWorker.addEventListener?.('message', event => {
       if (event.data?.type === 'fg_notif_open' && event.data.data) {
         handleNotificationTarget(event.data.data).catch(() => { });
+      } else if (event.data?.type === 'fg_push_shown' && event.data.data) {
+        handlePushShownFromSw(event.data.data).catch(() => { });
       }
     });
   }
