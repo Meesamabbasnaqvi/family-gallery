@@ -99,6 +99,7 @@ async function nativeDeleteKeys(ownerId, keys) {
 }
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VIDEO_EXT = { 'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov' };
+const ALLOWED_MEDIA_EXTS = new Set(['jpg', 'jpeg', 'mp4', 'webm', 'mov']);
 const CAM_FILTERS = {
   none: 'none',
   warm: 'sepia(0.32) saturate(1.4) brightness(1.06)',
@@ -167,6 +168,7 @@ let snapTimerInterval = null;
 let snapSecondsLeft = 0;
 let snapBlobUrl = null;
 let pendingNotifTarget = null;
+let passwordRecoveryMode = false;
 
 const storeGet = key => { try { return localStorage.getItem(key); } catch { return null; } };
 const storeSet = (key, val) => { try { val ? localStorage.setItem(key, val) : localStorage.removeItem(key); } catch { } };
@@ -200,16 +202,19 @@ function updateNotifyUI(pushSubscribed = false) {
   if (perm === 'denied') {
     btn.textContent = 'Alerts blocked';
     btn.disabled = true;
-    status.textContent = 'Blocked in browser';
+    status.textContent = 'Blocked';
+    status.dataset.state = 'blocked';
     return;
   }
   btn.disabled = false;
   if (enabled) {
     btn.textContent = 'Disable alerts';
-    status.textContent = pushSubscribed ? 'On (Push + Live)' : (getVapidPublicKey() ? 'On (Syncing push...)' : 'On (Live)');
+    status.textContent = pushSubscribed ? 'Push + Live' : (getVapidPublicKey() ? 'Syncing push...' : 'Live');
+    status.dataset.state = 'on';
   } else {
     btn.textContent = 'Enable alerts';
     status.textContent = 'Off';
+    status.dataset.state = 'off';
   }
 }
 
@@ -416,14 +421,17 @@ function captureInviteFromUrl() {
   if (params.get('shared') === '1') {
     hasPendingShare = true;
   }
-  const tab = params.get('tab');
-  const peerId = params.get('peer');
-  const photoId = params.get('photo');
+  const rawTab = params.get('tab');
+  const tab = rawTab === 'chats' ? 'chats' : (rawTab === 'gallery' ? 'gallery' : null);
+  const rawPeer = params.get('peer')?.trim();
+  const peerId = rawPeer && UUID_RE.test(rawPeer) ? rawPeer : null;
+  const rawPhoto = params.get('photo')?.trim();
+  const photoId = rawPhoto && UUID_RE.test(rawPhoto) ? rawPhoto : null;
   const requests = params.get('requests') === '1';
   if (tab || peerId || photoId || requests) {
     pendingNotifTarget = { tab: tab || 'gallery', peerId, photoId, requests };
   }
-  if ((code || params.has('shared') || tab || peerId || photoId || requests) && typeof history !== 'undefined' && typeof history.replaceState === 'function') {
+  if ((code || params.has('shared') || rawTab || rawPeer || rawPhoto || params.has('requests')) && typeof history !== 'undefined' && typeof history.replaceState === 'function') {
     params.delete('invite');
     params.delete('shared');
     params.delete('tab');
@@ -453,6 +461,10 @@ async function takeSharedPayloadFromDb() {
       getReq.onsuccess = () => {
         const val = getReq.result || null;
         if (val) store.delete('pending');
+        if (val?.savedAt && Date.now() - val.savedAt > 3600000) {
+          resolve(null);
+          return;
+        }
         resolve(val);
       };
       getReq.onerror = () => reject(getReq.error);
@@ -474,9 +486,8 @@ async function copyText(text, successMsg, fallbackLabel) {
 }
 
 function updateInviteDisplay() {
-  const link = buildInviteLink(family?.invite_code);
-  const label = link.includes('?invite=') ? 'Invite link' : 'Invite code';
-  $('invite').textContent = `${label} (share only with family): ${link}`;
+  const code = family?.invite_code || '';
+  $('invite').textContent = code ? `Share only with family · Code: ${code}` : '';
 }
 
 // Supabase returns errors instead of throwing them, so turn them into exceptions
@@ -562,6 +573,7 @@ async function cacheGetMeta(key) {
 }
 
 async function cacheSetMeta(key, value) {
+  if (!me?.id) return;
   const db = await openMediaCacheDb();
   if (!db) return;
   try {
@@ -632,7 +644,7 @@ async function getCachedUrlsMap(ownerId, keys) {
 }
 
 async function cachePutBlob(ownerId, storageKey, blob) {
-  if (!ownerId || !storageKey || !blob || blob.size > MAX_IMAGE_BYTES) return;
+  if (!ownerId || me?.id !== ownerId || !storageKey || !blob || blob.size > MAX_IMAGE_BYTES) return;
   if (await nativeWriteBlob(ownerId, storageKey, blob)) return;
   const db = await openMediaCacheDb();
   if (!db) return;
@@ -681,9 +693,34 @@ async function cacheDeleteBlobs(ownerId, keys) {
   }
 }
 
+async function clearShareCache() {
+  if (typeof indexedDB === 'undefined') return;
+  try {
+    const db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open('fg-share-db', 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains('shares')) req.result.createObjectStore('shares');
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    try {
+      await new Promise(resolve => {
+        const tx = db.transaction('shares', 'readwrite');
+        tx.objectStore('shares').clear();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+    } finally {
+      db.close();
+    }
+  } catch { }
+}
+
 async function clearMediaCache() {
   revokeBlobUrls();
   cleanedSnapKeys.clear();
+  await clearShareCache();
   const fs = nativeFs();
   if (fs) {
     await Promise.resolve(fs.rmdir({ path: 'fg-media', directory: 'DATA', recursive: true })).catch(() => { });
@@ -1626,9 +1663,24 @@ function showOfflineScreen(bodyText = 'Connect to the internet to sign in or loa
   $('offlineView').hidden = false;
 }
 
+function syncMenuAccount(name) {
+  const btn = $('editProfileBtn');
+  const card = $('menuAccountCard');
+  const avatar = $('menuProfileAvatar');
+  const clean = (name || '').trim();
+  if (btn) {
+    btn.textContent = clean;
+    btn.hidden = !clean;
+  }
+  if (avatar) avatar.textContent = clean ? clean.charAt(0).toUpperCase() : '?';
+  if (card) card.hidden = !clean;
+}
+
 function setMenuOpen(open) {
-  $('menuPanel').hidden = !open;
-  $('menuBtn').setAttribute('aria-expanded', String(Boolean(open)));
+  const isOpen = Boolean(open);
+  $('menuPanel').hidden = !isOpen;
+  if ($('menuBackdrop')) $('menuBackdrop').hidden = !isOpen;
+  $('menuBtn').setAttribute('aria-expanded', String(isOpen));
   syncNavHistory();
 }
 
@@ -1852,16 +1904,40 @@ function openSlideshow() {
 }
 
 function isSafeMediaUrl(url) {
-  return typeof url === 'string' && /^(?:https?:|blob:|capacitor:)/i.test(url.trim());
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('blob:')) {
+    if (typeof location !== 'undefined' && location.origin && location.origin !== 'null') {
+      return trimmed.startsWith(`blob:${location.origin}/`);
+    }
+    return /^blob:(?:https?:\/\/|null\/)/i.test(trimmed);
+  }
+  if (trimmed.startsWith('capacitor://')) return isNativeCap();
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return false;
+    const allowedOrigins = [];
+    if (typeof SUPABASE_URL === 'string' && SUPABASE_URL) {
+      try { allowedOrigins.push(new URL(SUPABASE_URL).origin); } catch { }
+    }
+    if (typeof location !== 'undefined' && location.protocol === 'https:' && location.origin) {
+      allowedOrigins.push(location.origin);
+    }
+    return allowedOrigins.includes(parsed.origin);
+  } catch {
+    return false;
+  }
 }
 
 function openPhotoWindow(url) {
   if (!isSafeMediaUrl(url)) return false;
   const win = typeof window !== 'undefined' && typeof window.open === 'function'
-    ? window.open(url, 'familyPhotoWindow', 'popup=yes,width=980,height=760,resizable=yes,scrollbars=yes')
+    ? window.open('', '_blank', 'popup=yes,width=980,height=760,resizable=yes,scrollbars=yes')
     : null;
   if (!win) return false;
   try { win.opener = null; } catch { }
+  try { win.location.replace(url); } catch { return false; }
   return true;
 }
 
@@ -2301,6 +2377,38 @@ async function refreshAlbums(cachedAlbums = null) {
   return albums;
 }
 
+function hasLocalAuthSession(uid) {
+  if (!uid || typeof localStorage === 'undefined') return false;
+  try {
+    let ref = '';
+    if (typeof SUPABASE_URL === 'string' && SUPABASE_URL) {
+      ref = new URL(SUPABASE_URL).hostname.split('.')[0];
+    }
+    const keys = ref ? [`sb-${ref}-auth-token`] : [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && /^sb-.*-auth-token$/.test(k) && !keys.includes(k)) keys.push(k);
+    }
+    for (const key of keys) {
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      const token = parsed?.refresh_token || parsed?.currentSession?.refresh_token || parsed?.session?.refresh_token;
+      const userId = parsed?.user?.id || parsed?.currentSession?.user?.id || parsed?.session?.user?.id;
+      if (token && (!userId || userId === uid)) return true;
+    }
+  } catch { }
+  return false;
+}
+
+function isRecoveryLaunch() {
+  if (passwordRecoveryMode) return true;
+  if (typeof location === 'undefined') return false;
+  const hash = String(location.hash || '');
+  const search = String(location.search || '');
+  return /(?:^|[&#?])type=recovery(?:&|$)/i.test(hash) || /(?:^|[&?])type=recovery(?:&|$)/i.test(search);
+}
+
 function getBootSnapshot(uid) {
   if (!uid) return null;
   try {
@@ -2325,6 +2433,46 @@ function saveBootSnapshot(members, albums) {
       savedAt: Date.now()
     }));
   } catch { }
+}
+
+async function pruneStaleFamilyBoot(uid, validFamilies) {
+  const snap = getBootSnapshot(uid);
+  if (!snap) return;
+  const validIds = new Set((validFamilies || []).map(f => f.id));
+  const oldIds = (snap.families || []).map(f => f.id);
+  const removed = oldIds.some(id => !validIds.has(id));
+  if (!validIds.size) {
+    storeSet('fg_boot', null);
+    storeSet('fg_family_id', null);
+    await clearMediaCache();
+    return;
+  }
+  if (!removed) return;
+  const membersByFamily = {};
+  const albumsByFamily = {};
+  for (const id of validIds) {
+    if (snap.membersByFamily?.[id]) membersByFamily[id] = snap.membersByFamily[id];
+    if (snap.albumsByFamily?.[id]) albumsByFamily[id] = snap.albumsByFamily[id];
+  }
+  const nextFamily = validIds.has(snap.family?.id) ? snap.family : validFamilies[0];
+  if (!validIds.has(storeGet('fg_family_id'))) storeSet('fg_family_id', nextFamily.id);
+  try {
+    storeSet('fg_boot', JSON.stringify({
+      ...snap,
+      families: validFamilies,
+      family: nextFamily,
+      membersByFamily,
+      albumsByFamily
+    }));
+  } catch { }
+  await cacheClearMeta();
+}
+
+async function evictFamilyFromCache(familyId) {
+  if (!familyId || !me?.id) return;
+  const snap = getBootSnapshot(me.id);
+  const remaining = (snap?.families || families || []).filter(f => f.id !== familyId);
+  await pruneStaleFamilyBoot(me.id, remaining);
 }
 
 async function enterFamily(offlineBoot = null, silentCacheFirst = false, preserveUiState = false) {
@@ -2421,7 +2569,7 @@ async function enterFamily(offlineBoot = null, silentCacheFirst = false, preserv
 async function syncBootInBackground(seq) {
   try {
     const { session } = await run(sb.auth.getSession());
-    if (seq !== startSeq) return;
+    if (seq !== startSeq || passwordRecoveryMode) return;
     if (!session?.user) {
       await start(null);
       return;
@@ -2431,15 +2579,17 @@ async function syncBootInBackground(seq) {
       run(sb.from('profiles').select('name').eq('id', me.id).maybeSingle()),
       run(sb.from('families').select('id, name, invite_code, created_by').order('name'))
     ]);
-    if (seq !== startSeq) return;
+    if (seq !== startSeq || passwordRecoveryMode) return;
     if (!prof) {
       myProfile = null;
       await start(session);
       return;
     }
     myProfile = prof;
-    $('editProfileBtn').textContent = myProfile.name;
+    syncMenuAccount(myProfile.name);
     families = fams || [];
+    await pruneStaleFamilyBoot(me.id, families);
+    if (seq !== startSeq || passwordRecoveryMode) return;
     if (!families.length) {
       await start(session);
       return;
@@ -2458,15 +2608,21 @@ async function syncBootInBackground(seq) {
 
 async function start(sessionOverride) {
   const seq = ++startSeq;
+  if (passwordRecoveryMode && sessionOverride !== null) {
+    hideAllViews();
+    $('logout').hidden = !me;
+    $('recovery').hidden = false;
+    return;
+  }
   hideAllViews();
   closeLightbox();
   closeSlideshow();
 
   // Instant Cache-First Boot: render saved home gallery immediately (~20ms) and sync silently
-  if (sessionOverride === undefined && !editingProfile && !storeGet('fg_pending_invite')) {
+  if (sessionOverride === undefined && !editingProfile && !isRecoveryLaunch() && !storeGet('fg_pending_invite')) {
     const lastUid = storeGet('fg_last_uid');
     const cachedBoot = getBootSnapshot(lastUid);
-    if (cachedBoot?.profile && cachedBoot?.families?.length) {
+    if (cachedBoot?.profile && cachedBoot?.families?.length && hasLocalAuthSession(lastUid)) {
       me = { id: lastUid };
       myProfile = cachedBoot.profile;
       families = cachedBoot.families;
@@ -2474,8 +2630,7 @@ async function start(sessionOverride) {
       family = families.find(f => f.id === savedId) || cachedBoot.family || families[0];
       $('menuBtn').hidden = false;
       $('logout').hidden = false;
-      $('editProfileBtn').textContent = myProfile.name;
-      $('editProfileBtn').hidden = false;
+      syncMenuAccount(myProfile.name);
       $('switchFamilyBtn').hidden = false;
       $('familySelect').replaceChildren(...families.map(f => new Option(f.name, f.id)));
       $('familySelect').value = family.id;
@@ -2500,7 +2655,7 @@ async function start(sessionOverride) {
       if (!isNetworkError(err)) throw err;
       const lastUid = storeGet('fg_last_uid');
       const boot = getBootSnapshot(lastUid);
-      if (boot?.profile && boot?.families?.length) {
+      if (boot?.profile && boot?.families?.length && hasLocalAuthSession(lastUid)) {
         session = { user: { id: lastUid } };
       } else {
         showOfflineScreen('Connect to the internet to sign in or refresh your session.');
@@ -2510,9 +2665,18 @@ async function start(sessionOverride) {
   }
   if (seq !== startSeq) return;
 
+  const prevUid = storeGet('fg_last_uid');
   me = session?.user || null;
-  if (me) storeSet('fg_last_uid', me.id);
-  else {
+  if (me) {
+    if (prevUid && prevUid !== me.id) {
+      storeSet('fg_boot', null);
+      storeSet('fg_family_id', null);
+      await removePushSubscription();
+      await clearMediaCache();
+      if (seq !== startSeq) return;
+    }
+    storeSet('fg_last_uid', me.id);
+  } else {
     storeSet('fg_last_uid', null);
     storeSet('fg_boot', null);
     storeSet('fg_family_id', null);
@@ -2524,7 +2688,7 @@ async function start(sessionOverride) {
   $('menuFamilySection').hidden = true;
   $('familyBadge').textContent = '';
   $('logout').hidden = !me;
-  $('editProfileBtn').hidden = true;
+  syncMenuAccount('');
   $('switchFamilyBtn').hidden = true;
 
   if (!me) {
@@ -2569,8 +2733,7 @@ async function start(sessionOverride) {
     return;
   }
 
-  $('editProfileBtn').textContent = myProfile.name;
-  $('editProfileBtn').hidden = false;
+  syncMenuAccount(myProfile.name);
 
   const pendingInvite = storeGet('fg_pending_invite');
   if (pendingInvite && !offlineBoot) {
@@ -2602,6 +2765,11 @@ async function start(sessionOverride) {
     }
   }
   if (seq !== startSeq) return;
+
+  if (!offlineBoot) {
+    await pruneStaleFamilyBoot(me.id, families);
+    if (seq !== startSeq) return;
+  }
 
   if (!families.length) {
     family = null;
@@ -2812,12 +2980,17 @@ async function recoverTileImage(figure, photo, failedKey) {
   }
 }
 
+function findGalleryFigure(photoId) {
+  if (!photoId || !UUID_RE.test(String(photoId))) return null;
+  return $('gallery')?.querySelector?.(`figure[data-id="${photoId}"]`) || null;
+}
+
 async function refreshStaleUrls(force = false) {
   if (!galleryPhotos.length) return;
   const now = Date.now();
   const stale = galleryPhotos.filter(p => {
     if (p.media_type === 'video' && !p.thumb_key) return false;
-    const figure = $('gallery').querySelector(`figure[data-id="${p.id}"]`);
+    const figure = findGalleryFigure(p.id);
     if (figure && !figure.querySelector('img')) return true;
     const issued = thumbIssuedAt.get(p.id) || 0;
     return force || (now - issued >= SIGNED_REFRESH_MS);
@@ -2839,7 +3012,7 @@ async function refreshStaleUrls(force = false) {
     thumbIssuedAt.set(photo.id, refreshedAt);
     if (keyUsed === photo.file_key) fullUrlCache.set(photo.file_key, { url, issuedAt: refreshedAt });
 
-    const figure = $('gallery').querySelector(`figure[data-id="${photo.id}"]`);
+    const figure = findGalleryFigure(photo.id);
     if (!figure) continue;
     const img = figure.querySelector('img');
     if (img) {
@@ -2889,21 +3062,25 @@ function appendPhotoFigures(photos, urlMap) {
 
 let precacheRunning = false;
 async function precacheFullImagesInBackground(photos) {
-  if (precacheRunning || isAppOffline() || !me || !Array.isArray(photos) || !photos.length) return;
+  const uid = me?.id;
+  const seq = startSeq;
+  if (precacheRunning || isAppOffline() || !uid || !Array.isArray(photos) || !photos.length) return;
   const images = photos.filter(p => p.media_type === 'image' && p.file_key);
   if (!images.length) return;
   precacheRunning = true;
   try {
-    const cached = await getCachedUrlsMap(me.id, images.map(p => p.file_key));
+    const cached = await getCachedUrlsMap(uid, images.map(p => p.file_key));
+    if (seq !== startSeq || me?.id !== uid) return;
     const missing = images.filter(p => !cached.has(p.file_key));
     if (!missing.length) return;
     const urlMap = await signKeysMap(missing.map(p => p.file_key));
+    if (seq !== startSeq || me?.id !== uid) return;
     let nextIdx = 0;
     const workers = Array.from({ length: Math.min(2, missing.length) }, async () => {
-      while (nextIdx < missing.length && !isAppOffline()) {
+      while (nextIdx < missing.length && !isAppOffline() && seq === startSeq && me?.id === uid) {
         const p = missing[nextIdx++];
         const url = urlMap.get(p.file_key);
-        if (url) await cacheImageFromUrl(me.id, p.file_key, url);
+        if (url) await cacheImageFromUrl(uid, p.file_key, url);
       }
     });
     await Promise.all(workers);
@@ -3032,7 +3209,7 @@ async function getFullSignedUrl(photo, forceFresh = false) {
 function updateLikeButton(photoId) {
   const entry = reactionState.get(photoId) || { count: 0, mine: false };
   $('lbLike').textContent = `${entry.mine ? '♥' : '♡'} ${entry.count || ''}`.trim();
-  const figure = $('gallery').querySelector(`figure[data-id="${photoId}"]`);
+  const figure = findGalleryFigure(photoId);
   const photo = galleryPhotos.find(p => p.id === photoId);
   if (figure && photo) updateTileCaption(figure, photo);
 }
@@ -3433,7 +3610,7 @@ async function openLightbox(photoId) {
       renderLightboxMedia(cachedFull);
       return;
     }
-    const thumbSrc = $('gallery').querySelector(`figure[data-id="${photo.id}"] img`)?.src;
+    const thumbSrc = findGalleryFigure(photo.id)?.querySelector?.('img')?.src;
     if (thumbSrc) {
       renderLightboxMedia(thumbSrc);
       renderedInstant = true;
@@ -3813,6 +3990,7 @@ function bindEvents() {
     const password = $('newPassword').value;
     if (password.length < 8) throw new Error('Password must be at least 8 characters.');
     await run(sb.auth.updateUser({ password }));
+    passwordRecoveryMode = false;
     $('recovery').reset();
     say('Password updated.');
     await start();
@@ -3831,6 +4009,12 @@ function bindEvents() {
     const opening = $('menuPanel').hidden;
     setMenuOpen(opening);
     if (opening && family?.created_by === me?.id) refreshPendingRequests().catch(() => { });
+  });
+
+  $('menuCloseBtn')?.addEventListener('click', () => setMenuOpen(false));
+  $('menuBackdrop')?.addEventListener('click', () => setMenuOpen(false));
+  $('menuAccountCard')?.addEventListener('click', e => {
+    if (e.target !== $('editProfileBtn')) $('editProfileBtn')?.click();
   });
 
   document.addEventListener('click', e => {
@@ -3911,17 +4095,27 @@ function bindEvents() {
 
   on($('leaveFamily'), 'click', async () => {
     if (!confirm(`Leave ${family.name}? Your photos in this family will be removed.`)) return;
-    await run(sb.rpc('leave_family', { f: family.id }));
-    storeSet('fg_family_id', null);
-    say(`Left ${family.name}.`);
+    const leftId = family.id;
+    const leftName = family.name;
+    await run(sb.rpc('leave_family', { f: leftId }));
+    await evictFamilyFromCache(leftId);
+    say(`Left ${leftName}.`);
     await start();
   });
 
   on($('notifyBtn'), 'click', toggleNotifications);
 
   on($('logout'), 'click', async () => {
+    startSeq++;
+    passwordRecoveryMode = false;
     editingProfile = false;
+    unsubscribeChatRealtime();
     await removePushSubscription();
+    me = null;
+    family = null;
+    storeSet('fg_last_uid', null);
+    storeSet('fg_boot', null);
+    storeSet('fg_family_id', null);
     await clearMediaCache();
     try { await run(sb.auth.signOut()); } catch { await sb.auth.signOut({ scope: 'local' }); }
     await start(null);
@@ -4425,7 +4619,8 @@ function bindEvents() {
       const res = await fetch(url);
       const blob = await res.blob();
       const objUrl = URL.createObjectURL(blob);
-      const ext = photo.file_key.split('.').pop() || 'jpg';
+      const rawExt = String(photo.file_key?.split('.').pop() || '').toLowerCase();
+      const ext = ALLOWED_MEDIA_EXTS.has(rawExt) ? rawExt : (photo.media_type === 'video' ? 'mp4' : 'jpg');
       const a = Object.assign(document.createElement('a'), { href: objUrl, download: `family-${photo.id.slice(0, 8)}.${ext}` });
       document.body.append?.(a);
       a.click();
@@ -4464,7 +4659,7 @@ function bindEvents() {
 
     Object.assign(photo, { album, caption, visibility });
     await cacheClearMeta();
-    const fig = $('gallery').querySelector(`figure[data-id="${photo.id}"]`);
+    const fig = findGalleryFigure(photo.id);
     if (fig) updateTileCaption(fig, photo);
     await refreshAlbums();
     say('Saved.');
@@ -4483,7 +4678,7 @@ function bindEvents() {
     galleryPhotos.splice(activeLightboxIdx, 1);
     renderedIds.delete(photo.id);
     shown = Math.max(0, shown - 1);
-    $('gallery').querySelector(`figure[data-id="${photo.id}"]`)?.remove();
+    findGalleryFigure(photo.id)?.remove();
     $('photoCount').textContent = galleryPhotos.length ? `${galleryPhotos.length} shown` : '';
     $('slideshowBtn').hidden = !galleryPhotos.length;
     closeLightbox();
@@ -4721,6 +4916,8 @@ function init() {
     sb.auth.onAuthStateChange((event, session) => {
       if (event === 'INITIAL_SESSION' || event === 'TOKEN_REFRESHED') return;
       if (event === 'PASSWORD_RECOVERY') {
+        passwordRecoveryMode = true;
+        startSeq++;
         me = session?.user || null;
         hideAllViews();
         $('logout').hidden = !me;
@@ -4728,6 +4925,7 @@ function init() {
         return;
       }
       if (event === 'SIGNED_OUT') {
+        passwordRecoveryMode = false;
         if (me) start(null).catch(err => say(err?.message || 'Failed to sign out.', true));
         return;
       }

@@ -122,7 +122,13 @@ create table if not exists join_requests (
 create table if not exists push_subscriptions (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null default auth.uid() references profiles on delete cascade,
-  endpoint text not null unique check (endpoint like 'https://%' and char_length(endpoint) <= 2048),
+  endpoint text not null unique check (
+    endpoint like 'https://%'
+    and char_length(endpoint) <= 2048
+    and endpoint !~ '[[:space:]]'
+    and endpoint ~ '^https://[^/@:?#[:space:]]+(/|$)'
+    and endpoint !~* '^https://(localhost|127\.[^/]*|10\.[^/]*|192\.168\.[^/]*|172\.(1[6-9]|2[0-9]|3[01])\.[^/]*|169\.254\.[^/]*|0\.0\.0\.0|\[[^/]*|[^/]*\.(local|internal|localhost|supabase\.co|supabase\.in))(/|$)'
+  ),
   p256dh text not null check (char_length(p256dh) between 10 and 512),
   auth text not null check (char_length(auth) between 8 and 256),
   user_agent text,
@@ -165,8 +171,13 @@ $$ select exists(select 1 from photo_shares where photo_id = p and user_id = aut
 
 create or replace function can_receive(p uuid, u uuid) returns boolean
 language sql security definer stable set search_path = public as
-$$ select exists(select 1 from photos ph join members m on m.family_id = ph.family_id
-                 where ph.id = p and m.user_id = u) $$;
+$$ select exists(
+  select 1 from photos ph join members m on m.family_id = ph.family_id
+  where ph.id = p
+    and ph.owner_id = auth.uid()
+    and is_member(ph.family_id)
+    and m.user_id = u
+) $$;
 
 create or replace function can_view_photo(p uuid) returns boolean
 language sql security definer stable set search_path = public as
@@ -201,6 +212,7 @@ $$ select exists(
       or (m.view_once = false and m.max_views is null)
       or (
         m.last_opened_at is not null
+        and m.last_opened_at <= now()
         and m.last_opened_at > now() - interval '30 seconds'
         and m.view_count <= coalesce(m.max_views, 1)
       )
@@ -553,8 +565,12 @@ alter table join_requests enable row level security;
 alter table push_subscriptions enable row level security;
 
 drop policy if exists own_profile on profiles;
-create policy own_profile on profiles for all
-  using (id = auth.uid()) with check (id = auth.uid());
+drop policy if exists own_profile_select on profiles;
+drop policy if exists own_profile_insert on profiles;
+drop policy if exists own_profile_update on profiles;
+create policy own_profile_select on profiles for select using (id = auth.uid());
+create policy own_profile_insert on profiles for insert with check (id = auth.uid());
+create policy own_profile_update on profiles for update using (id = auth.uid()) with check (id = auth.uid());
 drop policy if exists see_relatives on profiles;
 create policy see_relatives on profiles for select
   using (exists(select 1 from members m where m.user_id = profiles.id and is_member(m.family_id)));
@@ -576,7 +592,15 @@ create policy add_photos on photos for insert
     owner_id = auth.uid()
     and is_member(family_id)
     and file_key like auth.uid()::text || '/%'
-    and (thumb_key is null or thumb_key like auth.uid()::text || '/%')
+    and file_key not like '%..%'
+    and file_key not like '%//%'
+    and file_key not like auth.uid()::text || '/snaps/%'
+    and (thumb_key is null or (
+      thumb_key like auth.uid()::text || '/%'
+      and thumb_key not like '%..%'
+      and thumb_key not like '%//%'
+      and thumb_key not like auth.uid()::text || '/snaps/%'
+    ))
   );
 drop policy if exists edit_photos on photos;
 create policy edit_photos on photos for update
@@ -585,8 +609,37 @@ create policy edit_photos on photos for update
     owner_id = auth.uid()
     and is_member(family_id)
     and file_key like auth.uid()::text || '/%'
-    and (thumb_key is null or thumb_key like auth.uid()::text || '/%')
+    and file_key not like '%..%'
+    and file_key not like '%//%'
+    and file_key not like auth.uid()::text || '/snaps/%'
+    and (thumb_key is null or (
+      thumb_key like auth.uid()::text || '/%'
+      and thumb_key not like '%..%'
+      and thumb_key not like '%//%'
+      and thumb_key not like auth.uid()::text || '/snaps/%'
+    ))
   );
+
+create or replace function protect_photo_immutable_fields() returns trigger
+language plpgsql set search_path = public as $$
+begin
+  if auth.uid() is not null then
+    if new.id is distinct from old.id
+       or new.family_id is distinct from old.family_id
+       or new.owner_id is distinct from old.owner_id
+       or new.file_key is distinct from old.file_key
+       or new.thumb_key is distinct from old.thumb_key
+       or new.media_type is distinct from old.media_type then
+      raise exception 'Cannot modify immutable photo fields';
+    end if;
+  end if;
+  return new;
+end $$;
+
+drop trigger if exists photos_immutable_fields on photos;
+create trigger photos_immutable_fields
+  before update on photos
+  for each row execute function protect_photo_immutable_fields();
 drop policy if exists delete_photos on photos;
 create policy delete_photos on photos for delete using (owner_id = auth.uid());
 
@@ -604,6 +657,10 @@ create policy see_reactions on photo_reactions for select
   using (can_view_photo(photo_id));
 drop policy if exists add_reactions on photo_reactions;
 create policy add_reactions on photo_reactions for insert
+  with check (user_id = auth.uid() and can_view_photo(photo_id));
+drop policy if exists update_reactions on photo_reactions;
+create policy update_reactions on photo_reactions for update
+  using (user_id = auth.uid() and can_view_photo(photo_id))
   with check (user_id = auth.uid() and can_view_photo(photo_id));
 drop policy if exists remove_reactions on photo_reactions;
 create policy remove_reactions on photo_reactions for delete
@@ -639,14 +696,19 @@ create policy add_messages on messages for insert
   with check (
     sender_id = auth.uid()
     and is_chat_member(chat_id)
-    and (file_key is null or file_key like auth.uid()::text || '/snaps/%')
+    and (file_key is null or (
+      file_key like auth.uid()::text || '/snaps/%'
+      and file_key not like '%..%'
+      and file_key not like '%//%'
+    ))
     and view_count = 0
     and opened_at is null
+    and last_opened_at is null
     and consumed = false
   );
 drop policy if exists remove_messages on messages;
 create policy remove_messages on messages for delete
-  using (sender_id = auth.uid());
+  using (sender_id = auth.uid() and is_chat_member(chat_id));
 
 drop policy if exists see_join_requests on join_requests;
 create policy see_join_requests on join_requests for select
@@ -661,6 +723,24 @@ create policy cancel_join_request on join_requests for delete
 drop policy if exists own_push_subs on push_subscriptions;
 create policy own_push_subs on push_subscriptions for all
   using (user_id = auth.uid()) with check (user_id = auth.uid());
+
+create or replace function validate_push_subscription() returns trigger
+language plpgsql set search_path = public as $$
+begin
+  if new.endpoint is null
+     or char_length(new.endpoint) > 2048
+     or new.endpoint ~ '[[:space:]]'
+     or new.endpoint !~ '^https://[^/@:?#[:space:]]+(/|$)'
+     or new.endpoint ~* '^https://(localhost|127\.[^/]*|10\.[^/]*|192\.168\.[^/]*|172\.(1[6-9]|2[0-9]|3[01])\.[^/]*|169\.254\.[^/]*|0\.0\.0\.0|\[[^/]*|[^/]*\.(local|internal|localhost|supabase\.co|supabase\.in))(/|$)' then
+    raise exception 'Invalid push subscription endpoint';
+  end if;
+  return new;
+end $$;
+
+drop trigger if exists push_subscriptions_validate on push_subscriptions;
+create trigger push_subscriptions_validate
+  before insert or update on push_subscriptions
+  for each row execute function validate_push_subscription();
 
 do $$ begin
   if exists (select 1 from pg_publication where pubname = 'supabase_realtime') then

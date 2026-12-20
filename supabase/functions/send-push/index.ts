@@ -16,11 +16,55 @@ const VAPID_PRIVATE = Deno.env.get('VAPID_PRIVATE_KEY') ?? '';
 const VAPID_SUBJECT = Deno.env.get('VAPID_SUBJECT') ?? 'mailto:admin@example.com';
 const WEBHOOK_SECRET = Deno.env.get('WEBHOOK_SECRET') ?? '';
 
-function timingSafeEqualStr(a: string, b: string): boolean {
+const ALLOWED_PUSH_HOSTS = new Set([
+  'fcm.googleapis.com',
+  'android.googleapis.com',
+  'updates.push.services.mozilla.com',
+  'updates-autopush.stage.mozaws.net',
+  'updates-autopush.dev.mozaws.net'
+]);
+
+const ALLOWED_PUSH_SUFFIXES = [
+  '.push.services.mozilla.com',
+  '.push.apple.com',
+  '.notify.windows.com',
+  '.wns.windows.com',
+  '.push.samsungosp.com'
+];
+
+function isAllowedPushEndpoint(raw: string): boolean {
+  if (!raw || raw.length > 2048 || /\s/.test(raw)) return false;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || url.port) return false;
+  const host = url.hostname.toLowerCase();
+  if (!host || host.includes(':') || /^\d+(?:\.\d+){3}$/.test(host)) return false;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.supabase.co') ||
+    host.endsWith('.supabase.in')
+  ) {
+    return false;
+  }
+  if (ALLOWED_PUSH_HOSTS.has(host)) return true;
+  return ALLOWED_PUSH_SUFFIXES.some(suffix => host.endsWith(suffix) && host.length > suffix.length);
+}
+
+async function timingSafeEqualStr(a: string, b: string): Promise<boolean> {
   const enc = new TextEncoder();
-  const ab = enc.encode(a);
-  const bb = enc.encode(b);
-  if (ab.length !== bb.length) return false;
+  const [ha, hb] = await Promise.all([
+    crypto.subtle.digest('SHA-256', enc.encode(a)),
+    crypto.subtle.digest('SHA-256', enc.encode(b))
+  ]);
+  const ab = new Uint8Array(ha);
+  const bb = new Uint8Array(hb);
   let diff = 0;
   for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ bb[i];
   return diff === 0;
@@ -131,11 +175,14 @@ async function resolveEvent(table: string, record: Record<string, unknown>) {
 
 Deno.serve(async req => {
   if (req.method !== 'POST') return new Response('Method not allowed', { status: 405 });
+  if (!SUPABASE_URL || !SERVICE_KEY) {
+    return new Response(JSON.stringify({ error: 'Supabase config missing' }), { status: 500 });
+  }
   if (!WEBHOOK_SECRET) {
     return new Response(JSON.stringify({ error: 'WEBHOOK_SECRET not configured' }), { status: 500 });
   }
   const providedSecret = req.headers.get('x-webhook-secret') ?? '';
-  if (!providedSecret || !timingSafeEqualStr(providedSecret, WEBHOOK_SECRET)) {
+  if (!providedSecret || !(await timingSafeEqualStr(providedSecret, WEBHOOK_SECRET))) {
     return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 });
   }
   if (!VAPID_PUBLIC || !VAPID_PRIVATE) {
@@ -143,7 +190,7 @@ Deno.serve(async req => {
   }
 
   const event = await req.json().catch(() => null);
-  if (!event || event.type !== 'INSERT' || !event.record) {
+  if (!event || event.type !== 'INSERT' || !event.record || (event.schema && event.schema !== 'public')) {
     return new Response(JSON.stringify({ skipped: true }), { status: 200 });
   }
 
@@ -167,6 +214,10 @@ Deno.serve(async req => {
 
   await Promise.all(
     subs.map(async sub => {
+      if (!isAllowedPushEndpoint(sub.endpoint)) {
+        stale.push(sub.endpoint);
+        return;
+      }
       try {
         await webpush.sendNotification(
           { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },

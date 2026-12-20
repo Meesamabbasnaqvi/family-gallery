@@ -5,7 +5,8 @@
   <meta charset="utf-8">
   <meta name="viewport"
     content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.supabase.co; media-src 'self' blob: https://*.supabase.co; connect-src 'self' https://*.supabase.co wss://*.supabase.co; object-src 'none'; base-uri 'self'; form-action 'self';">
+  <meta http-equiv="Content-Security-Policy"
+    content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: https://*.supabase.co; media-src 'self' blob: https://*.supabase.co; connect-src 'self' https://*.supabase.co wss://*.supabase.co; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self';">
   <meta name="theme-color" content="#4f46e5">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -13,8 +14,8 @@
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="apple-touch-icon" href="icons/icon-192.png">
   <link rel="icon" type="image/png" href="icons/icon-192.png">
-  <script src="theme-init.js?v=35"></script>
-  <link rel="stylesheet" href="style.css?v=35">
+  <script src="theme-init.js?v=37"></script>
+  <link rel="stylesheet" href="style.css?v=37">
 </head>
 
 <body>
@@ -41,62 +42,85 @@
       <div class="menu-wrap">
         <button id="menuBtn" type="button" class="plain menu-btn" aria-expanded="false" aria-controls="menuPanel"
           aria-label="Open menu" hidden>&#9776;</button>
-        <div id="menuPanel" class="menu-panel card" hidden>
-          <div class="theme-section stack">
-            <div class="row between">
-              <strong class="theme-title">Theme</strong>
-              <span id="themeActiveLabel" class="muted">Gallery Indigo</span>
-            </div>
-            <div id="themePicker" class="theme-grid" role="group" aria-label="Color theme">
-              <button type="button" class="theme-chip active" data-theme="indigo"><span class="theme-dot"
-                  style="--dot:#4f46e5;--dot2:#ec4899"></span>Indigo</button>
-              <button type="button" class="theme-chip" data-theme="midnight"><span class="theme-dot"
-                  style="--dot:#0d1017;--dot2:#818cf8"></span>Dark</button>
-              <button type="button" class="theme-chip" data-theme="sunset"><span class="theme-dot"
-                  style="--dot:#e04f33;--dot2:#3730a3"></span>Sunset</button>
-              <button type="button" class="theme-chip" data-theme="ocean"><span class="theme-dot"
-                  style="--dot:#0284c7;--dot2:#6366f1"></span>Ocean</button>
-              </h1>
-            </div>
-          </div>
-          <div id="notifyRow" class="row between notify-row">
-            <button id="notifyBtn" type="button" class="plain">Enable alerts</button>
-            <span id="notifyStatus" class="muted">Off</span>
+        <div id="menuPanel" class="menu-panel card" role="region" aria-label="App menu" hidden>
+          <div class="menu-head row between">
+            <strong class="menu-heading">Menu</strong>
+            <button id="menuCloseBtn" type="button" class="plain menu-close-btn" aria-label="Close menu">&times;</button>
           </div>
 
-          <hr class="divider">
-          <div id="menuFamilySection" class="stack" hidden>
-            <strong id="familyTitle"></strong>
-            <div class="row">
-              <button id="copyInvite" type="button" class="plain">Copy invite link</button>
-              <button id="copyInviteCode" type="button" class="plain">Copy code</button>
+          <div id="menuAccountCard" class="menu-card menu-account" hidden>
+            <span id="menuProfileAvatar" class="chat-avatar chat-avatar-sm" aria-hidden="true"></span>
+            <div class="menu-account-info">
+              <button id="editProfileBtn" type="button" class="menu-profile-btn plain" hidden></button>
+              <span class="menu-sub">Display name &middot; Tap to edit</span>
+            </div>
+          </div>
+
+          <div id="menuFamilySection" class="menu-card stack" hidden>
+            <div class="menu-section-head row between">
+              <span class="menu-label">Family</span>
+              <strong id="familyTitle" class="menu-family-name"></strong>
             </div>
             <select id="familySelect" aria-label="Switch family" hidden></select>
-            <p id="invite" class="muted"></p>
-            <details id="manageFamily">
-              <summary id="manageFamilySummary">Family members &amp; settings</summary>
-              <div id="pendingRequestsWrap" class="stack" hidden>
-                <strong>Pending join requests</strong>
-                <ul id="pendingRequestsList" class="req-list"></ul>
+            <div class="menu-invite-box stack">
+              <div class="menu-btn-grid">
+                <button id="copyInvite" type="button" class="plain">Copy link</button>
+                <button id="copyInviteCode" type="button" class="plain">Copy code</button>
               </div>
-              <ul id="memberList"></ul>
-              <div class="row">
-                <button id="rotateInvite" type="button" class="plain" hidden>New invite code</button>
-                <button id="leaveFamily" type="button" class="plain danger" hidden>Leave family</button>
+              <p id="invite" class="muted"></p>
+            </div>
+            <details id="manageFamily" class="menu-details">
+              <summary id="manageFamilySummary">Family members &amp; settings</summary>
+              <div class="menu-details-body stack">
+                <div id="pendingRequestsWrap" class="stack" hidden>
+                  <strong class="menu-subhead">Pending join requests</strong>
+                  <ul id="pendingRequestsList" class="req-list"></ul>
+                </div>
+                <ul id="memberList"></ul>
+                <div class="menu-btn-grid">
+                  <button id="rotateInvite" type="button" class="plain" hidden>New invite code</button>
+                  <button id="leaveFamily" type="button" class="plain danger" hidden>Leave family</button>
+                </div>
               </div>
             </details>
-            <button id="switchFamilyBtn" type="button" class="plain" hidden>+ Join or create family</button>
-            <hr class="divider">
+            <button id="switchFamilyBtn" type="button" class="plain menu-full-btn" hidden>+ Join or create family</button>
           </div>
-          <div class="row between">
-            <button id="editProfileBtn" type="button" class="plain" hidden></button>
-            <button id="installBtn" type="button" class="plain" hidden>Install app</button>
-            <button id="logout" type="button" class="plain danger" hidden>Log out</button>
+
+          <div class="menu-card stack">
+            <div class="theme-section stack">
+              <div class="row between">
+                <strong class="theme-title">Theme</strong>
+                <span id="themeActiveLabel" class="menu-pill">Gallery Indigo</span>
+              </div>
+              <div id="themePicker" class="theme-grid" role="group" aria-label="Color theme">
+                <button type="button" class="theme-chip active" data-theme="indigo"><span
+                    class="theme-dot"></span>Indigo</button>
+                <button type="button" class="theme-chip" data-theme="midnight"><span
+                    class="theme-dot"></span>Dark</button>
+                <button type="button" class="theme-chip" data-theme="sunset"><span
+                    class="theme-dot"></span>Sunset</button>
+                <button type="button" class="theme-chip" data-theme="ocean"><span
+                    class="theme-dot"></span>Ocean</button>
+              </div>
+            </div>
+            <div id="notifyRow" class="row between notify-row">
+              <div class="menu-notify-meta">
+                <span class="theme-title">Alerts</span>
+                <span id="notifyStatus" class="menu-pill" data-state="off">Off</span>
+              </div>
+              <button id="notifyBtn" type="button" class="plain">Enable alerts</button>
+            </div>
+          </div>
+
+          <div class="menu-footer stack">
+            <button id="installBtn" type="button" class="plain menu-full-btn" hidden>Install app</button>
+            <button id="logout" type="button" class="plain danger menu-full-btn" hidden>Log out</button>
           </div>
         </div>
       </div>
     </div>
   </header>
+  <div id="menuBackdrop" class="menu-backdrop" hidden></div>
   <p id="msg" role="status"></p>
 
   <section id="offlineView" class="card stack" hidden>
@@ -524,9 +548,9 @@
     </div>
   </dialog>
 
-  <script src="vendor/supabase.min.js?v=35"></script>
-  <script src="config.js?v=35"></script>
-  <script src="app.js?v=35"></script>
+  <script src="vendor/supabase.min.js?v=37"></script>
+  <script src="config.js?v=37"></script>
+  <script src="app.js?v=37"></script>
 </body>
 
 </html>

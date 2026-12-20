@@ -1,16 +1,19 @@
-const CACHE_NAME = 'family-gallery-shell-v28';
+const CACHE_NAME = 'family-gallery-shell-v30';
 const SHELL_ASSETS = [
   './',
   './index.html',
-  './theme-init.js?v=35',
-  './style.css?v=35',
-  './vendor/supabase.min.js?v=35',
-  './config.js?v=35',
-  './app.js?v=35',
+  './theme-init.js?v=37',
+  './style.css?v=37',
+  './vendor/supabase.min.js?v=37',
+  './config.js?v=37',
+  './app.js?v=37',
   './manifest.webmanifest',
   './icons/icon-192.png',
   './icons/icon-512.png'
 ];
+const MAX_SHARE_FILES = 20;
+const MAX_SHARE_FILE_BYTES = 26214400;
+const ALLOWED_SHARE_VIDEO_TYPES = new Set(['video/mp4', 'video/webm', 'video/quicktime']);
 
 self.addEventListener('install', event => {
   event.waitUntil(
@@ -57,35 +60,53 @@ self.addEventListener('fetch', event => {
   const url = new URL(request.url);
 
   // Intercept Android PWA Share Target POST and redirect back into the app
-  if (request.method === 'POST' && url.origin === self.location.origin) {
-    event.respondWith((async () => {
-      try {
-        const form = await request.formData();
-        const files = form.getAll('media').filter(f => f && typeof f.arrayBuffer === 'function');
-        const serialized = await Promise.all(files.map(async f => ({
-          name: f.name || `shared-${Date.now()}.jpg`,
-          type: f.type || 'image/jpeg',
-          lastModified: f.lastModified || Date.now(),
-          buffer: await f.arrayBuffer()
-        })));
-        const caption = [form.get('title'), form.get('text')]
-          .map(v => (typeof v === 'string' ? v.trim() : ''))
-          .filter(Boolean)
-          .join(' — ');
-        await saveSharedPayload({ files: serialized, caption, savedAt: Date.now() });
-      } catch { }
-      return Response.redirect('./?shared=1', 303);
-    })());
-    return;
+  if (request.method === 'POST' && url.origin === self.location.origin && request.mode === 'navigate') {
+    const scopeRoot = new URL('./', self.location.href).pathname;
+    if (url.pathname === scopeRoot || url.pathname === `${scopeRoot}index.html`) {
+      event.respondWith((async () => {
+        try {
+          const form = await request.formData();
+          const files = form.getAll('media')
+            .filter(f => {
+              if (!f || typeof f.arrayBuffer !== 'function') return false;
+              if (typeof f.size === 'number' && f.size > MAX_SHARE_FILE_BYTES) return false;
+              const t = String(f.type || '').toLowerCase();
+              return !t || t.startsWith('image/') || ALLOWED_SHARE_VIDEO_TYPES.has(t);
+            })
+            .slice(0, MAX_SHARE_FILES);
+          const serialized = [];
+          for (const f of files) {
+            const buffer = await f.arrayBuffer();
+            if (buffer.byteLength > MAX_SHARE_FILE_BYTES) continue;
+            serialized.push({
+              name: String(f.name || `shared-${Date.now()}.jpg`).slice(0, 120),
+              type: String(f.type || 'image/jpeg').slice(0, 64),
+              lastModified: Number(f.lastModified) || Date.now(),
+              buffer
+            });
+          }
+          const caption = [form.get('title'), form.get('text')]
+            .map(v => (typeof v === 'string' ? v.trim() : ''))
+            .filter(Boolean)
+            .join(' — ')
+            .slice(0, 300);
+          await saveSharedPayload({ files: serialized, caption, savedAt: Date.now() });
+        } catch { }
+        return Response.redirect('./?shared=1', 303);
+      })());
+      return;
+    }
   }
 
   if (request.method !== 'GET' || url.origin !== self.location.origin) return;
+
+  const isSafeCacheUrl = !url.search || /^\?v=\d+$/.test(url.search);
 
   // Network-first for app shell so updates apply online while keeping offline boot
   event.respondWith(
     fetch(request)
       .then(res => {
-        if (res && res.ok) {
+        if (res && res.ok && res.type === 'basic' && isSafeCacheUrl) {
           const copy = res.clone();
           caches.open(CACHE_NAME).then(c => c.put(request, copy)).catch(() => { });
         }
@@ -109,13 +130,14 @@ self.addEventListener('push', event => {
   } catch {
     payload = { body: event.data ? event.data.text() : '' };
   }
-  const title = payload.title || 'Family gallery';
-  const body = payload.body || 'New family update';
+  const title = (typeof payload.title === 'string' && payload.title.trim() ? payload.title : 'Family gallery').slice(0, 120);
+  const body = (typeof payload.body === 'string' && payload.body.trim() ? payload.body : 'New family update').slice(0, 240);
+  const tag = (typeof payload.tag === 'string' && payload.tag.trim() ? payload.tag : 'family-gallery-alert').slice(0, 100);
   const data = {
-    url: payload.url || './',
-    tab: payload.tab || 'gallery',
-    peerId: payload.peerId || null,
-    photoId: payload.photoId || null,
+    url: typeof payload.url === 'string' ? payload.url : './',
+    tab: payload.tab === 'chats' ? 'chats' : 'gallery',
+    peerId: typeof payload.peerId === 'string' ? payload.peerId : null,
+    photoId: typeof payload.photoId === 'string' ? payload.photoId : null,
     requests: Boolean(payload.requests)
   };
   event.waitUntil(
@@ -123,7 +145,7 @@ self.addEventListener('push', event => {
       body,
       icon: './icons/icon-192.png',
       badge: './icons/icon-192.png',
-      tag: payload.tag || 'family-gallery-alert',
+      tag,
       renotify: true,
       data
     })
@@ -157,7 +179,9 @@ self.addEventListener('notificationclick', event => {
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clientList => {
       for (const client of clientList) {
-        if (client.url.startsWith(self.location.origin) && 'focus' in client) {
+        let sameOrigin = false;
+        try { sameOrigin = new URL(client.url).origin === self.location.origin; } catch { }
+        if (sameOrigin && 'focus' in client) {
           client.postMessage({ type: 'fg_notif_open', data });
           return client.focus();
         }
